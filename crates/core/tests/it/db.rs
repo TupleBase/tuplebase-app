@@ -1,9 +1,14 @@
 //! Integration tests against the databases in `docker-compose.yml`.
 //! Skipped unless `TUPLEBASE_IT=1` (see docs/DEVELOPMENT.md).
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use serde_json::json;
 use tuplebase_core::config::{Adapter, Connection};
-use tuplebase_core::db::{Db, ExecOptions, ObjectInfo, ObjectKind, ROLLED_BACK_NOTE};
+use tuplebase_core::db::{
+    CancelHandle, Db, ExecOptions, ObjectInfo, ObjectKind, QueryCancelled, ROLLED_BACK_NOTE,
+};
 
 const READ: ExecOptions = ExecOptions {
     read_only: true,
@@ -1179,4 +1184,69 @@ async fn redshift_decodes_timetz_and_skips_describing_an_empty_result() {
         .unwrap();
     assert!(empty.rows.is_empty());
     assert!(empty.columns.is_empty());
+}
+
+#[tokio::test]
+async fn a_slow_query_can_be_cancelled_on_the_server() {
+    each_adapter(async |db, conn| {
+        let db = Arc::new(db);
+        let sleep_sql = match conn.adapter {
+            Adapter::Postgres | Adapter::Redshift => "SELECT pg_sleep(30)",
+            _ => "SELECT SLEEP(30)",
+        };
+        for opts in [READ, WRITE] {
+            let cancel = CancelHandle::new();
+            let trigger = cancel.clone();
+            let task = {
+                let (db, conn) = (db.clone(), conn.clone());
+                tokio::spawn(async move {
+                    db.execute_script_cancellable(&conn, sleep_sql, opts, cancel)
+                        .await
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let started = Instant::now();
+            trigger.cancel();
+            let err = tokio::time::timeout(Duration::from_secs(4), task)
+                .await
+                .expect("cancelled promptly")
+                .unwrap()
+                .unwrap_err();
+            assert!(err.is::<QueryCancelled>(), "{:?}: {err:#}", conn.adapter);
+            assert!(started.elapsed() < Duration::from_secs(3));
+            // Pool remains healthy afterwards.
+            assert_eq!(user_count(&db, &conn).await, 3);
+        }
+
+        // Cancelling a multi-statement script inside a transaction rolls back and never
+        // runs statements after the cancelled one.
+        let script = format!(
+            "START TRANSACTION; UPDATE users SET name = 'cancelled' WHERE id = 1; \
+             {sleep_sql}; \
+             UPDATE users SET name = 'after-cancel' WHERE id = 2"
+        );
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let task = {
+            let (db, conn) = (db.clone(), conn.clone());
+            tokio::spawn(async move {
+                db.execute_script_cancellable(&conn, &script, WRITE, cancel)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        trigger.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(4), task)
+            .await
+            .expect("cancelled promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is::<QueryCancelled>(), "{:?}: {err:#}", conn.adapter);
+        let r = db
+            .execute(&conn, "SELECT name FROM users WHERE id = 1", READ)
+            .await
+            .unwrap();
+        assert_eq!(r.rows[0][0], json!("Ada Lovelace"));
+    })
+    .await;
 }

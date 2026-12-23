@@ -306,12 +306,13 @@ pub(super) async fn run_reads(
     pool: &MongoPool,
     reads: Vec<ReadOp>,
     max_rows: usize,
+    comment: Option<&str>,
 ) -> Result<ScriptResult> {
     let started = Instant::now();
     let total = reads.len();
     let mut shown = None;
     for (index, op) in reads.into_iter().enumerate() {
-        let result = read(pool, op, max_rows, Some(READ_ONLY_MAX_TIME)).await;
+        let result = read(pool, op, max_rows, Some(READ_ONLY_MAX_TIME), comment).await;
         shown = Some(numbered(result, index, total)?);
     }
     finish(pool, shown, total, false, started)
@@ -322,6 +323,7 @@ pub(super) async fn run(
     pool: &MongoPool,
     commands: Vec<Command>,
     max_rows: usize,
+    comment: Option<&str>,
 ) -> Result<ScriptResult> {
     let started = Instant::now();
     let total = commands.len();
@@ -329,7 +331,7 @@ pub(super) async fn run(
     let mut changed = false;
     for (index, command) in commands.into_iter().enumerate() {
         let result = match command.as_read_unguarded() {
-            Some(op) => read(pool, op, max_rows, None).await,
+            Some(op) => read(pool, op, max_rows, None, comment).await,
             None => {
                 changed = true;
                 write(pool, command).await
@@ -342,6 +344,31 @@ pub(super) async fn run(
         }
     }
     finish(pool, shown, total, changed, started)
+}
+
+/// The `$currentOp` pipeline that finds active operations tagged with `comment`.
+fn cancel_pipeline(comment: &str) -> [Document; 2] {
+    [
+        doc! { "$currentOp": { "allUsers": false } },
+        doc! { "$match": { "command.comment": comment } },
+    ]
+}
+
+/// Asks MongoDB or DocumentDB to stop any active operation tagged with `comment`.
+/// Best effort: users without `killOp` privileges simply ignore the error, and
+/// dropping the query future closes any open cursor.
+pub(super) async fn cancel_op(pool: &MongoPool, comment: &str) {
+    let admin = pool.client.database("admin");
+    let Ok(mut cursor) = admin.aggregate(cancel_pipeline(comment)).await else {
+        return;
+    };
+    while let Ok(Some(op)) = cursor.try_next().await {
+        if let Some(opid) = op.get("opid") {
+            let _ = admin
+                .run_command(doc! { "killOp": 1, "op": opid.clone() })
+                .await;
+        }
+    }
 }
 
 fn numbered(result: Result<QueryResult>, index: usize, total: usize) -> Result<QueryResult> {
@@ -394,16 +421,19 @@ fn shorter(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
 }
 
 /// The one typed driver call for each read. `max_time`, set for read-only work, caps
-/// how long the server may spend on it.
+/// how long the server may spend on it. `comment`, when set, tags `find` and `aggregate`
+/// operations so [`cancel_op`] can find and stop them on the server.
 async fn read(
     pool: &MongoPool,
     op: ReadOp,
     max_rows: usize,
     max_time: Option<Duration>,
+    comment: Option<&str>,
 ) -> Result<QueryResult> {
     // Read-only work (with `max_time`) may not spill to the server's disk, which would
     // let one read use it without bound. The guard already refuses `allowDiskUse: true`.
     let no_disk = (max_time.is_some() && pool.no_disk_for_reads).then_some(false);
+    let comment = comment.map(|c| Bson::String(c.to_owned()));
     let docs = match op {
         ReadOp::ListDatabases => {
             let databases = pool
@@ -449,6 +479,7 @@ async fn read(
             options.limit = Some(limit.map_or(cap, |n| n.min(cap)));
             options.max_time = max_time;
             options.allow_disk_use = no_disk;
+            options.comment = comment;
             let cursor = pool
                 .collection(&target)
                 .find(filter)
@@ -464,6 +495,7 @@ async fn read(
             let mut options = FindOneOptions::default();
             options.projection = projection;
             options.max_time = max_time;
+            options.comment = comment;
             let found = pool
                 .collection(&target)
                 .find_one(filter)
@@ -485,6 +517,7 @@ async fn read(
             options.allow_disk_use = no_disk.or(allow_disk_use);
             options.max_time = shorter(max_time_ms.map(Duration::from_millis), max_time);
             options.batch_size = batch_size;
+            options.comment = comment;
             let cursor = pool
                 .collection(&target)
                 .aggregate(pipeline)
@@ -1457,5 +1490,17 @@ mod tests {
         assert_eq!(database.as_deref(), Some("shop"));
         assert_eq!(command.get_str("verbosity").unwrap(), "queryPlanner");
         assert_eq!(command.keys().next().map(String::as_str), Some("explain"));
+    }
+
+    #[test]
+    fn cancel_pipeline_matches_own_operations_by_comment() {
+        let pipeline = cancel_pipeline("tuplebase:cancel:1:2");
+        assert_eq!(
+            pipeline,
+            [
+                doc! { "$currentOp": { "allUsers": false } },
+                doc! { "$match": { "command.comment": "tuplebase:cancel:1:2" } },
+            ]
+        );
     }
 }

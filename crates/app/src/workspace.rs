@@ -50,6 +50,7 @@ actions!(
     [
         RunQuery,
         RunAll,
+        StopQuery,
         OpenSettings,
         OpenConnections,
         CheckForUpdates,
@@ -90,6 +91,8 @@ macro_rules! secondary {
 
 /// Opens and closes the Connections dialog.
 pub(crate) const CONNECTIONS_KEY: &str = secondary!("k");
+/// Stops the query running in the active tab.
+const STOP_KEY: &str = secondary!(".");
 
 /// Call after `gpui_kit::init`, so the `Input` binding overrides the editor's own
 /// one, which would insert a newline.
@@ -99,6 +102,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(RUN_KEY, RunQuery, None),
         KeyBinding::new(RUN_ALL_KEY, RunAll, Some("Input")),
         KeyBinding::new(RUN_ALL_KEY, RunAll, None),
+        KeyBinding::new(STOP_KEY, StopQuery, Some("Input")),
+        KeyBinding::new(STOP_KEY, StopQuery, None),
         KeyBinding::new(SETTINGS_KEY, OpenSettings, None),
         KeyBinding::new(CONNECTIONS_KEY, OpenConnections, None),
         KeyBinding::new(secondary!("="), IncreaseFontSize, None),
@@ -446,7 +451,8 @@ impl Workspace {
         let Some(ix) = self.tab_index(name) else {
             return;
         };
-        self.tabs.remove(ix);
+        let removed = self.tabs.remove(ix);
+        removed.tab.update(cx, |tab, _| tab.cancel_running());
         if self.active.as_deref() == Some(name) {
             self.active = None;
             let next = if ix < self.tabs.len() {
@@ -1612,6 +1618,11 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &RunAll, _, cx| {
                         if let Some(tab) = this.active_tab().filter(|_| this.form.is_none()) {
                             tab.update(cx, |tab, cx| tab.run_all(cx));
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &StopQuery, _, cx| {
+                        if let Some(tab) = this.active_tab().filter(|_| this.form.is_none()) {
+                            tab.update(cx, |tab, cx| tab.stop_query(cx));
                         }
                     }))
                     .child(

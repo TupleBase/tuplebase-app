@@ -2,9 +2,12 @@
 //! MongoDB and once as DocumentDB (which can't run locally: the same server stands in,
 //! without TLS). Skipped unless `TUPLEBASE_IT=1` (see docs/DEVELOPMENT.md).
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use serde_json::json;
 use tuplebase_core::config::{Adapter, Connection, MongoSettings};
-use tuplebase_core::db::{Db, ExecOptions, ObjectInfo, ObjectKind};
+use tuplebase_core::db::{CancelHandle, Db, ExecOptions, ObjectInfo, ObjectKind, QueryCancelled};
 use tuplebase_core::mongo_shell::{AggregateRequest, FindRequest};
 
 const READ: ExecOptions = ExecOptions {
@@ -559,6 +562,49 @@ async fn mongo_structured_requests_are_read_only_even_when_writes_are_allowed() 
         db.execute(&conn, &format!("db.{coll}.drop()"), WRITE)
             .await
             .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_slow_mongo_query_can_be_cancelled() {
+    each_adapter(async |db, adapter| {
+        let db = Arc::new(db);
+        let conn = connection(adapter, "dev");
+        // Pure aggregation pipeline with no JavaScript: works in read-only mode too.
+        let slow = "db.users.aggregate([\
+            {$limit: 1},\
+            {$project: {a: {$range: [0, 10000]}}},\
+            {$unwind: '$a'},\
+            {$project: {b: {$range: [0, 10000]}}},\
+            {$unwind: '$b'},\
+            {$count: 'n'}\
+        ])";
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let task = {
+            let (db, conn) = (db.clone(), conn.clone());
+            tokio::spawn(async move {
+                db.execute_script_cancellable(&conn, slow, READ, cancel)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = Instant::now();
+        trigger.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(4), task)
+            .await
+            .expect("cancelled promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is::<QueryCancelled>(), "{adapter:?}: {err:#}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Subsequent queries still succeed.
+        let r = db
+            .execute(&conn, "db.users.countDocuments()", READ)
+            .await
+            .unwrap();
+        assert_eq!(r.rows, [vec![json!(3)]]);
     })
     .await;
 }

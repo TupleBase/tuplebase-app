@@ -1,11 +1,16 @@
 //! SQLite needs no server, so these always run.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use serde_json::json;
 use sqlx::Executor;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection as _};
 use tuplebase_core::config::{Adapter, Connection};
-use tuplebase_core::db::{Db, ExecOptions, ObjectInfo, ObjectKind, ROLLED_BACK_NOTE};
+use tuplebase_core::db::{
+    CancelHandle, Db, ExecOptions, ObjectInfo, ObjectKind, QueryCancelled, ROLLED_BACK_NOTE,
+};
 
 const READ: ExecOptions = ExecOptions {
     read_only: true,
@@ -364,4 +369,77 @@ async fn triggers_views_and_indexes_show_their_definitions() {
         detail: String::new(),
     };
     assert!(db.call_template(&conn, &routine).await.is_err());
+}
+
+/// A recursive CTE that runs long enough to be interrupted mid-flight.
+const SLOW_SQLITE_QUERY: &str = "WITH RECURSIVE r(n) AS (\
+     SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200000000\
+ ) SELECT COUNT(*) FROM r";
+
+#[tokio::test]
+async fn a_slow_query_can_be_cancelled() {
+    let (_dir, conn) = database().await;
+    let db = Arc::new(Db::new());
+    for opts in [READ, WRITE] {
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let task = {
+            let (db, conn) = (db.clone(), conn.clone());
+            tokio::spawn(async move {
+                db.execute_script_cancellable(&conn, SLOW_SQLITE_QUERY, opts, cancel)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        trigger.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("cancelled promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is::<QueryCancelled>(), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The pool stays usable afterwards.
+        assert_eq!(user_count(&db, &conn).await, 2);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_query_in_a_transaction_rolls_back_and_stops_later_statements() {
+    let (_dir, conn) = database().await;
+    let db = Arc::new(Db::new());
+    let script = format!(
+        "BEGIN; INSERT INTO users (id, name) VALUES (99, 'Temp'); \
+         {SLOW_SQLITE_QUERY}; \
+         INSERT INTO users (id, name) VALUES (100, 'After')"
+    );
+    let cancel = CancelHandle::new();
+    let trigger = cancel.clone();
+    let task = {
+        let (db, conn) = (db.clone(), conn.clone());
+        tokio::spawn(async move {
+            db.execute_script_cancellable(&conn, &script, WRITE, cancel)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    trigger.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("cancelled promptly")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.is::<QueryCancelled>(), "{err:#}");
+    assert_eq!(user_count(&db, &conn).await, 2);
+    // Another connection can write immediately: no lock was left behind.
+    Db::new()
+        .execute(
+            &conn,
+            "INSERT INTO users (id, name) VALUES (3, 'Free')",
+            WRITE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_count(&db, &conn).await, 3);
 }
