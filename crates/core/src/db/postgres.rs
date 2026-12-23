@@ -142,6 +142,25 @@ pub(super) async fn end_transaction(
     Ok(open)
 }
 
+/// The server's process ID for `conn`, used by [`cancel`] to stop a running query.
+pub(super) async fn backend_pid(conn: &mut PgConnection) -> Option<i32> {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *conn)
+        .await
+        .ok()
+}
+
+/// Asks PostgreSQL to cancel the query running on backend `pid`, over another
+/// connection from `pool`. Best effort: any user can cancel their own backend.
+pub(super) async fn cancel(pool: &PgPool, pid: Option<i32>) {
+    if let Some(pid) = pid {
+        let _ = sqlx::query("SELECT pg_cancel_backend($1)")
+            .bind(pid)
+            .execute(pool)
+            .await;
+    }
+}
+
 pub(super) async fn column_names(pool: &PgPool) -> Result<Vec<(String,)>> {
     Ok(sqlx::query_as(
         "SELECT DISTINCT column_name::text FROM information_schema.columns \

@@ -53,6 +53,8 @@ on those.
   under the cursor when nothing is selected. The toolbar's Run button does the same.
 - `Cmd+Shift+Enter` or `Ctrl+Shift+Enter` runs everything in the editor, several statements at
   once.
+- Stop a running query with the Stop button or `Cmd+.` on macOS (`Ctrl+.` on Windows and Linux);
+  TupleBase also cancels it on the server.
 - Statements end at `;`, as the database reads them: a `;` in a string, a comment, a
   PostgreSQL or Redshift `$$` body or a MariaDB or MySQL `BEGIN … END` body doesn't end one.
 - Autocomplete SQL keywords and the connection's table and column names. Suggestions show after

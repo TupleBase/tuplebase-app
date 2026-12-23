@@ -24,6 +24,7 @@ mod sqlite;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,7 +35,7 @@ use sqlx::mysql::MySqlPool;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPool;
 use sqlx::{AssertSqlSafe, Column, Executor, Row, SqlSafeStr, Statement};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::config::{Adapter, Connection, Family};
 use crate::ssh::Tunnel;
@@ -453,6 +454,70 @@ impl Open {
 /// open pool is free again at once; one still locked after this is connecting.
 const BUSY_SLOT_WAIT: Duration = Duration::from_millis(200);
 
+/// How long to wait for a database server to cancel a running query before giving up and
+/// closing the connection locally.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Cancels a running query, stopping it both here and on the database server.
+/// Calling [`CancelHandle::cancel`] never blocks, so it is safe on the UI thread (A1).
+#[derive(Clone, Default)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the query to stop. Idempotent and non-blocking.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
+    /// Resolves once [`CancelHandle::cancel`] has been called, immediately if it already was.
+    async fn cancelled(&self) {
+        // Register the waiter before checking the flag so a `cancel()` between the check
+        // and the await cannot be missed.
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Returned when a query was stopped through a [`CancelHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryCancelled;
+
+impl std::fmt::Display for QueryCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Query cancelled")
+    }
+}
+
+impl std::error::Error for QueryCancelled {}
+
+/// A unique comment tag for one cancellable MongoDB / DocumentDB run.
+fn next_cancel_tag() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("tuplebase:cancel:{}:{seq}", std::process::id())
+}
+
 /// One connection's pool, and how its last attempt to connect went.
 #[derive(Default)]
 struct Slot {
@@ -594,7 +659,7 @@ impl Db {
         {
             bail!("read-only: run one statement at a time");
         }
-        let run = self.run(conn, &[statement], opts).await?;
+        let run = self.run(conn, &[statement], opts, None).await?;
         let mut result = run.result;
         if run.rolled_back {
             result.note = Some(ROLLED_BACK_NOTE);
@@ -613,7 +678,26 @@ impl Db {
         if statements.is_empty() {
             bail!("nothing to run");
         }
-        self.run(conn, &statements, opts).await
+        self.run(conn, &statements, opts, None).await
+    }
+
+    /// Like [`Db::execute_script`], stopping early and asking the server to cancel the
+    /// active query when `cancel` is triggered. Returns [`QueryCancelled`] if cancelled.
+    pub async fn execute_script_cancellable(
+        &self,
+        conn: &Connection,
+        sql: &str,
+        opts: ExecOptions,
+        cancel: CancelHandle,
+    ) -> Result<ScriptResult> {
+        let statements = safety::split_statements(conn.adapter, sql);
+        if statements.is_empty() {
+            bail!("nothing to run");
+        }
+        if cancel.is_cancelled() {
+            return Err(QueryCancelled.into());
+        }
+        self.run(conn, &statements, opts, Some(cancel)).await
     }
 
     /// Uses one connection throughout, so transactions and session settings carry over
@@ -623,14 +707,15 @@ impl Db {
         conn: &Connection,
         statements: &[&str],
         opts: ExecOptions,
+        cancel: Option<CancelHandle>,
     ) -> Result<ScriptResult> {
         // Each family has its own runner. SQL's is the rest of this function rather than a
         // second async fn: one more level of nested futures overflows the compiler's query
         // depth limit in callers such as the integration tests.
         match conn.adapter.family() {
             Family::Sql => {}
-            Family::Document => return self.run_mongo(conn, statements, opts).await,
-            Family::KeyValue => return self.run_dynamo(conn, statements, opts).await,
+            Family::Document => return self.run_mongo(conn, statements, opts, cancel).await,
+            Family::KeyValue => return self.run_dynamo(conn, statements, opts, cancel).await,
         }
         let read_only = opts.read_only || conn.readonly;
         if read_only {
@@ -645,38 +730,52 @@ impl Db {
         let mut rolled_back = false;
 
         macro_rules! run_all {
-            ($pool:expr, $dialect:expr, $decode:path, $end_transaction:path) => {{
+            (
+                $pool:expr,
+                $dialect:expr,
+                $decode:path,
+                $end_transaction:path,
+                $prepare_cancel:expr,
+                $server_cancel:expr,
+                $cleanup_cancel:expr
+            ) => {{
                 let Dialect {
                     read_only_begin: begin,
                     read_only_end: end,
                     describe_empty,
                     ..
                 } = $dialect;
-                let mut c = Lease::new($pool.acquire().await?);
+                let acquired = match &cancel {
+                    Some(cancel) => tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(QueryCancelled.into()),
+                        res = $pool.acquire() => res?,
+                    },
+                    None => $pool.acquire().await?,
+                };
+                let mut c = Lease::new(acquired);
+                let cancel_state = match &cancel {
+                    Some(cancel) => tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(QueryCancelled.into()),
+                        state = ($prepare_cancel)(&mut **c, cancel) => Some(state),
+                    },
+                    None => None,
+                };
                 // The statements that were sent, up to the one that failed.
                 let mut sent = 0;
-                let mut ran = async {
-                    for (index, sql) in statements.iter().copied().enumerate() {
-                        sent = index + 1;
-                        if read_only {
-                            c.execute(begin).await?;
-                        }
-                        let mut out = run!(
-                            &mut **c,
-                            conn.adapter,
-                            sql,
-                            opts.max_rows,
-                            $decode,
-                            describe_empty
-                        );
-                        // The statement never ran, and its types are known now: run it
-                        // again, in a new read-only transaction when it had one.
-                        if out.as_ref().is_err_and(lost_unnamed_statement) {
+                let mut ran = {
+                    let cancel_ref = cancel.as_ref();
+                    let mut run_statements = Box::pin(async {
+                        for (index, sql) in statements.iter().copied().enumerate() {
+                            if cancel_ref.is_some_and(CancelHandle::is_cancelled) {
+                                return Err(QueryCancelled.into());
+                            }
+                            sent = index + 1;
                             if read_only {
-                                c.execute(end).await?;
                                 c.execute(begin).await?;
                             }
-                            out = run!(
+                            let mut out = run!(
                                 &mut **c,
                                 conn.adapter,
                                 sql,
@@ -684,25 +783,79 @@ impl Db {
                                 $decode,
                                 describe_empty
                             );
+                            if cancel_ref.is_some_and(CancelHandle::is_cancelled) {
+                                return Err(QueryCancelled.into());
+                            }
+                            // The statement never ran, and its types are known now: run it
+                            // again, in a new read-only transaction when it had one.
+                            if out.as_ref().is_err_and(lost_unnamed_statement) {
+                                if read_only {
+                                    c.execute(end).await?;
+                                    c.execute(begin).await?;
+                                }
+                                out = run!(
+                                    &mut **c,
+                                    conn.adapter,
+                                    sql,
+                                    opts.max_rows,
+                                    $decode,
+                                    describe_empty
+                                );
+                                if cancel_ref.is_some_and(CancelHandle::is_cancelled) {
+                                    return Err(QueryCancelled.into());
+                                }
+                            }
+                            if read_only && c.execute(end).await.is_err() {
+                                c.close_on_drop();
+                            }
+                            let result = if total > 1 {
+                                out.with_context(|| format!("statement {} of {total}", index + 1))?
+                            } else {
+                                out?
+                            };
+                            // A CALL or a RETURNING shows rows yet may have changed things.
+                            changed |= result.rows_affected.is_some()
+                                || !safety::starts_with_read(conn.adapter, sql);
+                            if shown.is_none() || !result.columns.is_empty() {
+                                shown = Some(result);
+                            }
                         }
-                        if read_only && c.execute(end).await.is_err() {
-                            c.close_on_drop();
+                        Ok::<_, anyhow::Error>(())
+                    });
+                    match &cancel {
+                        Some(cancel) => {
+                            let out = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => None,
+                                res = &mut run_statements => Some(res),
+                            };
+                            match out {
+                                Some(res) => {
+                                    if cancel.is_cancelled() {
+                                        return Err(QueryCancelled.into());
+                                    }
+                                    res
+                                }
+                                None => {
+                                    // `run_statements` is still alive, holding `c` open so the
+                                    // server session ID cannot be reused while we cancel it.
+                                    let deadline = tokio::time::Instant::now() + CANCEL_TIMEOUT;
+                                    if let Some(state) = cancel_state {
+                                        let _ = tokio::time::timeout_at(
+                                            deadline,
+                                            ($server_cancel)(&$pool, state),
+                                        )
+                                        .await;
+                                    }
+                                    let _ = tokio::time::timeout_at(deadline, &mut run_statements)
+                                        .await;
+                                    return Err(QueryCancelled.into());
+                                }
+                            }
                         }
-                        let result = if total > 1 {
-                            out.with_context(|| format!("statement {} of {total}", index + 1))?
-                        } else {
-                            out?
-                        };
-                        // A CALL or a RETURNING shows rows yet may have changed things.
-                        changed |= result.rows_affected.is_some()
-                            || !safety::starts_with_read(conn.adapter, sql);
-                        if shown.is_none() || !result.columns.is_empty() {
-                            shown = Some(result);
-                        }
+                        None => run_statements.await,
                     }
-                    Ok::<_, anyhow::Error>(())
-                }
-                .await;
+                };
                 // Whether the statements succeeded or not, none of them may leave a
                 // transaction open on a connection that later work, from another tab or
                 // the MCP server, would get from the pool. Ending one loses what it
@@ -710,7 +863,11 @@ impl Db {
                 // Where the server can't say whether one is open, the statements tell.
                 let script_left_open =
                     safety::leaves_transaction_open(conn.adapter, &statements[..sent]);
-                if let Ok(open) = $end_transaction(&mut **c, script_left_open).await {
+                let cleaned = match &cancel {
+                    Some(_) => ($cleanup_cancel)(&mut **c).await.is_ok(),
+                    None => true,
+                };
+                if cleaned && let Ok(open) = $end_transaction(&mut **c, script_left_open).await {
                     c.reusable();
                     // Read-only work's transactions are the guard's own.
                     rolled_back = open && !read_only;
@@ -721,17 +878,31 @@ impl Db {
                 ran
             }};
         }
-        match self.pool(conn).await? {
+        match self.pool_cancellable(conn, cancel.as_ref()).await? {
             Pool::Pg(pool) => run_all!(
                 pool,
                 postgres::DIALECT,
                 postgres::value,
-                postgres::end_transaction
+                postgres::end_transaction,
+                |c, _| postgres::backend_pid(c),
+                postgres::cancel,
+                |_| async { Ok::<(), anyhow::Error>(()) }
             )?,
-            Pool::My(pool) => run_all!(pool, mysql::DIALECT, mysql::value, mysql::end_transaction)?,
+            Pool::My(pool) => run_all!(
+                pool,
+                mysql::DIALECT,
+                mysql::value,
+                mysql::end_transaction,
+                |c, _| mysql::connection_id(c),
+                mysql::cancel,
+                |_| async { Ok::<(), anyhow::Error>(()) }
+            )?,
             Pool::Sqlite(pools) => {
                 let pool = if read_only {
                     for statement in statements {
+                        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                            return Err(QueryCancelled.into());
+                        }
                         sqlite::check_one_statement(&pools.read_only, statement).await?;
                     }
                     pools.read_only
@@ -742,14 +913,25 @@ impl Db {
                     pool,
                     sqlite::DIALECT,
                     sqlite::value,
-                    sqlite::end_transaction
+                    sqlite::end_transaction,
+                    |c, cancel: &CancelHandle| {
+                        let flag = cancel.flag();
+                        async move {
+                            let _ = sqlite::install_cancel_handler(c, flag).await;
+                        }
+                    },
+                    |_, _| async {},
+                    sqlite::clear_cancel_handler
                 )?
             }
             Pool::Redshift(pool) => run_all!(
                 pool,
                 redshift::DIALECT,
                 redshift::value,
-                redshift::end_transaction
+                redshift::end_transaction,
+                |c, _| redshift::backend_pid(c),
+                redshift::cancel,
+                |_| async { Ok::<(), anyhow::Error>(()) }
             )
             .map_err(redshift::explain)?,
             Pool::Mongo(_) => bail!("MongoDB commands run in run_mongo"),
@@ -774,6 +956,7 @@ impl Db {
         conn: &Connection,
         statements: &[&str],
         opts: ExecOptions,
+        cancel: Option<CancelHandle>,
     ) -> Result<ScriptResult> {
         let total = statements.len();
         let numbered = |index: usize, e: String| {
@@ -797,12 +980,37 @@ impl Db {
         } else {
             None
         };
-        let Pool::Mongo(pool) = self.pool(conn).await? else {
+        let Pool::Mongo(pool) = self.pool_cancellable(conn, cancel.as_ref()).await? else {
             bail!("\"{}\" is not a MongoDB connection", conn.name);
         };
-        match reads {
-            Some(reads) => mongo::run_reads(&pool, reads, opts.max_rows).await,
-            None => mongo::run(&pool, commands, opts.max_rows).await,
+        let Some(cancel) = cancel else {
+            return match reads {
+                Some(reads) => mongo::run_reads(&pool, reads, opts.max_rows, None).await,
+                None => mongo::run(&pool, commands, opts.max_rows, None).await,
+            };
+        };
+        if cancel.is_cancelled() {
+            return Err(QueryCancelled.into());
+        }
+        let tag = next_cancel_tag();
+        let run = Box::pin(async {
+            match reads {
+                Some(reads) => mongo::run_reads(&pool, reads, opts.max_rows, Some(&tag)).await,
+                None => mongo::run(&pool, commands, opts.max_rows, Some(&tag)).await,
+            }
+        });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = tokio::time::timeout(CANCEL_TIMEOUT, mongo::cancel_op(&pool, &tag)).await;
+                Err(QueryCancelled.into())
+            }
+            res = run => {
+                if cancel.is_cancelled() {
+                    return Err(QueryCancelled.into());
+                }
+                res
+            }
         }
     }
 
@@ -846,7 +1054,9 @@ impl Db {
         let Pool::Mongo(pool) = self.pool(conn).await? else {
             bail!("\"{}\" is not a MongoDB connection", conn.name);
         };
-        Ok(mongo::run_reads(&pool, vec![read], max_rows).await?.result)
+        Ok(mongo::run_reads(&pool, vec![read], max_rows, None)
+            .await?
+            .result)
     }
 
     /// Runs PartiQL statements on DynamoDB, each alone with `ExecuteStatement`.
@@ -857,6 +1067,7 @@ impl Db {
         conn: &Connection,
         statements: &[&str],
         opts: ExecOptions,
+        cancel: Option<CancelHandle>,
     ) -> Result<ScriptResult> {
         let total = statements.len();
         let read_only = opts.read_only || conn.readonly;
@@ -871,10 +1082,25 @@ impl Db {
                 })?;
             }
         }
-        let Pool::Dynamo(pool) = self.pool(conn).await? else {
+        let Pool::Dynamo(pool) = self.pool_cancellable(conn, cancel.as_ref()).await? else {
             bail!("\"{}\" is not a DynamoDB connection", conn.name);
         };
-        dynamo::run(&pool, conn.adapter, statements, read_only, opts.max_rows).await
+        let Some(cancel) = cancel else {
+            return dynamo::run(&pool, conn.adapter, statements, read_only, opts.max_rows).await;
+        };
+        if cancel.is_cancelled() {
+            return Err(QueryCancelled.into());
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(QueryCancelled.into()),
+            res = dynamo::run(&pool, conn.adapter, statements, read_only, opts.max_rows) => {
+                if cancel.is_cancelled() {
+                    return Err(QueryCancelled.into());
+                }
+                res
+            }
+        }
     }
 
     /// Column names across the connection's tables, for autocomplete.
@@ -989,6 +1215,21 @@ impl Db {
             Pool::Redshift(p) => redshift::call_template(&p, object).await,
             Pool::Mongo(_) => bail!("MongoDB has no functions or procedures to call"),
             Pool::Dynamo(_) => bail!("DynamoDB has no functions or procedures to call"),
+        }
+    }
+
+    async fn pool_cancellable(
+        &self,
+        conn: &Connection,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Pool> {
+        match cancel {
+            Some(cancel) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(QueryCancelled.into()),
+                res = self.pool(conn) => res,
+            },
+            None => self.pool(conn).await,
         }
     }
 
@@ -1460,5 +1701,93 @@ pub(super) mod tests {
         assert!(!ObjectKind::Extension.has_definition());
         assert!(ObjectKind::Function.is_routine());
         assert!(!ObjectKind::Trigger.is_routine());
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_wakes_waiters_and_resolves_when_already_cancelled() {
+        let already = CancelHandle::new();
+        assert!(!already.is_cancelled());
+        already.cancel();
+        already.cancel();
+        assert!(already.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), already.cancelled())
+            .await
+            .expect("already cancelled resolves immediately");
+
+        let live = CancelHandle::new();
+        let waiter = live.clone();
+        let task = tokio::spawn(async move { waiter.cancelled().await });
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        live.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("waiter woke up")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pre_cancelled_query_stops_before_connecting() {
+        let db = Db::new();
+        let opts = ExecOptions {
+            read_only: false,
+            max_rows: 10,
+        };
+        for adapter in Adapter::ALL {
+            let conn = connection(adapter);
+            let cancel = CancelHandle::new();
+            cancel.cancel();
+            let err = db
+                .execute_script_cancellable(&conn, "SELECT 1", opts, cancel)
+                .await
+                .unwrap_err();
+            assert!(err.is::<QueryCancelled>(), "{adapter:?}: {err:#}");
+        }
+        assert!(db.open_connections().await.is_empty(), "nothing was opened");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_hanging_connection_returns_cancelled_promptly() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let mut conn = connection(Adapter::Postgres);
+        conn.port = port;
+        let db = Arc::new(Db::new());
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let run = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.execute_script_cancellable(
+                    &conn,
+                    "SELECT 1",
+                    ExecOptions {
+                        read_only: false,
+                        max_rows: 10,
+                    },
+                    cancel,
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
+        trigger.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("cancelled promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is::<QueryCancelled>(), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        silent.abort();
     }
 }

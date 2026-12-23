@@ -4,6 +4,8 @@
 
 use std::ffi::CStr;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use libsqlite3_sys::{
@@ -58,6 +60,29 @@ pub(super) async fn end_transaction(
         conn.execute("ROLLBACK").await?;
     }
     Ok(open)
+}
+
+/// Virtual-machine steps between cancellation checks on a SQLite connection.
+const CANCEL_CHECK_OPS: i32 = 1000;
+
+/// Interrupts a long-running SQLite statement once `cancelled` turns true. Returning
+/// `false` tells sqlx's progress callback to return non-zero, aborting the worker
+/// thread's `sqlite3_step` with `SQLITE_INTERRUPT`.
+pub(super) async fn install_cancel_handler(
+    conn: &mut SqliteConnection,
+    cancelled: Arc<AtomicBool>,
+) -> Result<()> {
+    let mut handle = conn.lock_handle().await?;
+    handle.set_progress_handler(CANCEL_CHECK_OPS, move || !cancelled.load(Ordering::Relaxed));
+    Ok(())
+}
+
+/// Removes the progress handler installed by [`install_cancel_handler`] before a
+/// connection returns to the pool.
+pub(super) async fn clear_cancel_handler(conn: &mut SqliteConnection) -> Result<()> {
+    let mut handle = conn.lock_handle().await?;
+    handle.remove_progress_handler();
+    Ok(())
 }
 
 /// Refuses `sql` unless SQLite reads it as one statement (S2). Given several, sqlx runs

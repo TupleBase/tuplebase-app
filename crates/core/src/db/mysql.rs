@@ -116,6 +116,28 @@ pub(super) async fn end_transaction(
     Ok(open)
 }
 
+/// The server's thread ID for `conn`, used by [`cancel`] to stop a running query.
+pub(super) async fn connection_id(conn: &mut MySqlConnection) -> Option<u64> {
+    let id: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
+        .fetch_one(&mut *conn)
+        .await
+        .ok()?;
+    u64::try_from(id).ok().filter(|&id| id > 0)
+}
+
+/// Asks MySQL or MariaDB to stop the statement running on connection `id`, over another
+/// connection from `pool`. `KILL QUERY` takes a literal thread ID rather than a bound
+/// parameter, and any user may cancel their own connections' queries.
+pub(super) async fn cancel(pool: &MySqlPool, id: Option<u64>) {
+    if let Some(id) = id {
+        let _ = pool.execute(AssertSqlSafe(cancel_sql(id))).await;
+    }
+}
+
+fn cancel_sql(id: u64) -> String {
+    format!("KILL QUERY {id}")
+}
+
 pub(super) async fn column_names(pool: &MySqlPool) -> Result<Vec<(String,)>> {
     Ok(sqlx::query_as(
         "SELECT DISTINCT CAST(column_name AS CHAR) FROM information_schema.columns \
@@ -417,5 +439,10 @@ mod tests {
             call_sql(ObjectKind::Procedure, "s", "p", &unnamed),
             "CALL `s`.`p`(@out1);\nSELECT @out1;"
         );
+    }
+
+    #[test]
+    fn cancel_uses_kill_query_with_the_thread_id() {
+        assert_eq!(cancel_sql(42), "KILL QUERY 42");
     }
 }

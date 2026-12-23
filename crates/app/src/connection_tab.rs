@@ -18,7 +18,9 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tuplebase_core::config::{Connection, Family};
-use tuplebase_core::db::{Db, ExecOptions, ROLLED_BACK_NOTE, ScriptResult};
+use tuplebase_core::db::{
+    CancelHandle, Db, ExecOptions, QueryCancelled, ROLLED_BACK_NOTE, ScriptResult,
+};
 use tuplebase_core::safety;
 
 use crate::completions::{self, MongoCompletions, MongoScope, SchemaNames, SqlCompletions};
@@ -34,6 +36,10 @@ const RUN_HINT: &str = "Run the selection or the statement at the cursor (⌘↵
 #[cfg(not(target_os = "macos"))]
 const RUN_HINT: &str =
     "Run the selection or the statement at the cursor (Ctrl+Enter). Run all: Ctrl+Shift+Enter";
+#[cfg(target_os = "macos")]
+const STOP_HINT: &str = "Stop the running query (⌘.)";
+#[cfg(not(target_os = "macos"))]
+const STOP_HINT: &str = "Stop the running query (Ctrl+.)";
 #[cfg(target_os = "macos")]
 const NO_STATEMENT: &str = "No statement at the cursor. Select some SQL, or run all with ⌘⇧↵";
 #[cfg(not(target_os = "macos"))]
@@ -106,6 +112,19 @@ pub(crate) enum TabEvent {
     ConnectionChanged,
 }
 
+/// A query currently running on this tab. Dropping it cancels the query so closing
+/// or reconnecting a tab stops any work still running on the server.
+pub(crate) struct RunningQuery {
+    pub(crate) cancel: CancelHandle,
+    pub(crate) stopping: bool,
+}
+
+impl Drop for RunningQuery {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 pub(crate) struct ConnectionTab {
     db: Arc<Db>,
     conn: Connection,
@@ -129,6 +148,8 @@ pub(crate) struct ConnectionTab {
     connected: bool,
     /// The query run whose result is still to show; an earlier one's is dropped.
     pub(crate) run: u64,
+    /// The query currently running on this tab, if any.
+    pub(crate) running: Option<RunningQuery>,
     /// The newest queries run on this connection, newest first.
     history: Vec<String>,
     /// The sizes panels were dragged to, by name.
@@ -219,6 +240,7 @@ impl ConnectionTab {
             started: false,
             connected: false,
             run: 0,
+            running: None,
             history,
             panels,
             _subscriptions,
@@ -340,6 +362,8 @@ impl ConnectionTab {
     /// Starts again with `conn`, such as after its settings were edited: the rows and
     /// tables shown so far go, and it connects anew.
     pub(crate) fn reconnect(&mut self, conn: Connection, cx: &mut Context<Self>) {
+        // Cancel any query still running on the previous connection.
+        self.running = None;
         self.set_connection(conn, cx);
         self.close_row_detail(cx);
         self.results.update(cx, |table, cx| {
@@ -456,6 +480,25 @@ impl ConnectionTab {
         !matches!(self.status, Status::Busy(_))
     }
 
+    /// Stops the query currently running on this tab, if any.
+    pub(crate) fn stop_query(&mut self, cx: &mut Context<Self>) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        if running.stopping {
+            return;
+        }
+        running.stopping = true;
+        running.cancel.cancel();
+        self.status = Status::Busy("Stopping…".into());
+        cx.notify();
+    }
+
+    /// Cancels any running query when the tab is being torn down.
+    pub(crate) fn cancel_running(&mut self) {
+        self.running = None;
+    }
+
     /// Runs `sql` as a script and has it recorded in the history.
     pub(crate) fn run_sql(&mut self, sql: String, cx: &mut Context<Self>) {
         if !self.can_run() {
@@ -469,6 +512,11 @@ impl ConnectionTab {
         self.status = Status::Busy("Running…".into());
         self.run += 1;
         let run = self.run;
+        let cancel = CancelHandle::new();
+        self.running = Some(RunningQuery {
+            cancel: cancel.clone(),
+            stopping: false,
+        });
         cx.notify();
         let db = self.db.clone();
         let conn = self.conn.clone();
@@ -478,7 +526,11 @@ impl ConnectionTab {
         };
         cx.spawn(async move |this, cx| {
             let checked = conn.clone();
-            let result = io(async move { db.execute_script(&conn, &sql, opts).await }).await;
+            let result = io(async move {
+                db.execute_script_cancellable(&conn, &sql, opts, cancel)
+                    .await
+            })
+            .await;
             // A tab closed meanwhile is gone, and its result with it.
             this.update(cx, |this, cx| this.finish_query(run, checked, result, cx))
                 .ok();
@@ -494,13 +546,15 @@ impl ConnectionTab {
         result: anyhow::Result<ScriptResult>,
         cx: &mut Context<Self>,
     ) {
-        if result.is_err() {
+        let cancelled = result.as_ref().is_err_and(|e| e.is::<QueryCancelled>());
+        if result.is_err() && !cancelled {
             self.check_still_connected(conn, cx);
         }
         // An earlier run that finishes late must not replace a later one's.
         if self.run != run {
             return;
         }
+        self.running = None;
         let family = self.conn.adapter.family();
         let sql = family == Family::Sql;
         self.status = match &result {
@@ -523,6 +577,7 @@ impl ConnectionTab {
                     done.into()
                 })
             }
+            Err(_) if cancelled => Status::Done("Query cancelled".into()),
             Err(e) => Status::Failed(format!("{e:#}").into()),
         };
         if let Ok(run) = &result {
@@ -805,8 +860,17 @@ impl Render for ConnectionTab {
                             .tooltip("Delete connection")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Delete))),
                     )
-                    .child(
-                        Button::new("run")
+                    .child(match &self.running {
+                        Some(running) => Button::new("stop")
+                            .cursor_pointer()
+                            .danger()
+                            .small()
+                            .icon(IconName::Square)
+                            .label("Stop")
+                            .tooltip(STOP_HINT)
+                            .loading(running.stopping)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_query(cx))),
+                        None => Button::new("run")
                             .cursor_pointer()
                             .primary()
                             .small()
@@ -815,7 +879,7 @@ impl Render for ConnectionTab {
                             .tooltip(RUN_HINT)
                             .loading(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.run_query(cx))),
-                    ),
+                    }),
             )
             .child(
                 div().flex_1().min_h_0().child(
@@ -944,7 +1008,9 @@ mod tests {
     use serde_json::json;
     use std::rc::Rc;
     use tuplebase_core::config::{Adapter, Family};
-    use tuplebase_core::db::{ObjectInfo, ObjectKind, QueryResult, ROLLED_BACK_NOTE, ScriptResult};
+    use tuplebase_core::db::{
+        ObjectInfo, ObjectKind, QueryCancelled, QueryResult, ROLLED_BACK_NOTE, ScriptResult,
+    };
 
     /// The test connection's tab, open and done connecting, with "SELECT 1;" in its
     /// editor.
@@ -2205,5 +2271,125 @@ mod tests {
         assert!(!chip(handle, cx));
         cx.update(|cx| tab.update(cx, |this, _| this.server_read_only = Some(false)));
         assert!(chip(handle, cx));
+    }
+
+    #[gpui_kit::test]
+    fn running_a_query_shows_stop_button_and_clicking_it_cancels(cx: &mut TestAppContext) {
+        let (handle, _, tab) = open_db(cx);
+        // Seed an earlier result so we verify cancelling keeps it visible.
+        cx.update(|cx| {
+            tab.update(cx, |this, cx| {
+                this.results.update(cx, |table, cx| {
+                    table.delegate_mut().show(&QueryResult {
+                        columns: vec!["id".into()],
+                        rows: vec![vec![json!(7)]],
+                        truncated: false,
+                        rows_affected: None,
+                        elapsed_ms: 1,
+                        note: None,
+                        documents: None,
+                        server_read_only: None,
+                    });
+                    table.refresh(cx);
+                });
+                cx.notify();
+            });
+        });
+
+        window_action(handle, cx, |window, cx| {
+            assert!(window.find("run").visible());
+            assert!(window.try_find("stop").is_none());
+            window.click("run", cx);
+        });
+        let (run, cancel, conn) = cx.update(|cx| {
+            let this = tab.read(cx);
+            let running = this.running.as_ref().expect("query is running");
+            assert!(!running.stopping);
+            assert!(!running.cancel.is_cancelled());
+            (this.run, running.cancel.clone(), this.connection().clone())
+        });
+        window_action(handle, cx, |window, cx| {
+            assert!(window.find("stop").visible());
+            assert!(window.try_find("run").is_none());
+            window.click("stop", cx);
+        });
+        cx.update(|cx| {
+            let this = tab.read(cx);
+            assert!(cancel.is_cancelled());
+            assert!(this.running.as_ref().is_some_and(|r| r.stopping));
+            assert!(matches!(&this.status, Status::Busy(s) if s.as_ref() == "Stopping…"));
+        });
+
+        // Clicking stop again while already stopping is a harmless no-op.
+        window_action(handle, cx, |window, cx| window.click("stop", cx));
+
+        cx.update(|cx| {
+            tab.update(cx, |this, cx| {
+                this.finish_query(run, conn, Err(QueryCancelled.into()), cx);
+            });
+        });
+        window_action(handle, cx, |window, _| {
+            assert!(window.find("run").visible());
+            assert!(window.try_find("stop").is_none());
+        });
+        cx.update(|cx| {
+            let this = tab.read(cx);
+            assert!(this.running.is_none());
+            assert!(matches!(&this.status, Status::Done(s) if s.as_ref() == "Query cancelled"));
+            assert_eq!(this.results.read(cx).delegate().cell(0, 0), "7");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stop_shortcut_cancels_a_running_query_from_the_editor(cx: &mut TestAppContext) {
+        let (handle, _, tab) = open_db(cx);
+        window_action(handle, cx, |window, cx| {
+            window.click("sql-editor", cx);
+            // Pressing the stop shortcut while idle does nothing.
+            window.press("secondary-.", cx);
+        });
+        cx.update(|cx| assert!(matches!(tab.read(cx).status, Status::Idle)));
+
+        window_action(handle, cx, |window, cx| {
+            window.press("secondary-enter", cx);
+        });
+        let cancel = cx.update(|cx| tab.read(cx).running.as_ref().unwrap().cancel.clone());
+        window_action(handle, cx, |window, cx| {
+            window.press("secondary-.", cx);
+        });
+        cx.update(|cx| {
+            let this = tab.read(cx);
+            assert!(cancel.is_cancelled());
+            assert!(matches!(&this.status, Status::Busy(s) if s.as_ref() == "Stopping…"));
+            assert_eq!(this.editor.read(cx).value().as_str(), "SELECT 1;");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_tab_or_reconnecting_cancels_a_running_query(cx: &mut TestAppContext) {
+        let (handle, workspace, tab) = open_db(cx);
+        cx.update(|cx| tab.update(cx, |this, cx| this.run_query(cx)));
+        let cancel = cx.update(|cx| tab.read(cx).running.as_ref().unwrap().cancel.clone());
+        assert!(!cancel.is_cancelled());
+        window_action(handle, cx, |window, cx| {
+            window.click("tab-close-db", cx);
+        });
+        assert!(cancel.is_cancelled());
+
+        let tab = open_tab(handle, &workspace, "db", cx);
+        window_action(handle, cx, |window, cx| {
+            let editor = tab.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.set_value("SELECT 1;", window, cx));
+        });
+        cx.update(|cx| tab.update(cx, |this, cx| this.run_query(cx)));
+        let cancel = cx.update(|cx| tab.read(cx).running.as_ref().unwrap().cancel.clone());
+        cx.update(|cx| {
+            tab.update(cx, |this, cx| {
+                let conn = this.connection().clone();
+                this.reconnect(conn, cx);
+            });
+        });
+        assert!(cancel.is_cancelled());
+        cx.update(|cx| assert!(tab.read(cx).running.is_none()));
     }
 }
