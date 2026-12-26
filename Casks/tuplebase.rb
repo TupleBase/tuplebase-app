@@ -1,6 +1,6 @@
 cask "tuplebase" do
-  version "0.15.0"
-  sha256 "4c547947d307824be03f2e57d8555bd1593b64d47dfd806372edfcaa1a2eaad4"
+  version "0.16.0"
+  sha256 "d5052d5c901fd6889cafa391f4a97144b4c1d88b1b217ac0ff00a3fdef2d1f2e"
 
   url "https://github.com/TupleBase/tuplebase-app/releases/download/v#{version}/TupleBase-#{version}-macos-arm64.dmg"
   name "TupleBase"
