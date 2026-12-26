@@ -22,6 +22,7 @@ use tuplebase_core::db::{
     CancelHandle, Db, ExecOptions, QueryCancelled, ROLLED_BACK_NOTE, ScriptResult,
 };
 use tuplebase_core::safety;
+use tuplebase_core::schema_map::{SchemaMap, UpdatedBy};
 
 use crate::completions::{self, MongoCompletions, MongoScope, SchemaNames, SqlCompletions};
 use crate::results::ResultsDelegate;
@@ -29,6 +30,7 @@ use crate::row_detail::{RowDetail, RowDetailEvent};
 use crate::run_button::{RunButton, RunStatement};
 use crate::runtime::io;
 use crate::schema::{SchemaEvent, SchemaPanel};
+use crate::schema_map::{SchemaMapEvent, SchemaMapPanel};
 use crate::workspace::{Panel, RUN_KEY};
 
 #[cfg(target_os = "macos")]
@@ -59,6 +61,7 @@ const SERVER_GUARD_HINT: &str = "TupleBase lets only reads through. The server d
 const EDIT_ICON: &[u8] = include_bytes!("../../../assets/icons/square-pen.svg");
 const DELETE_ICON: &[u8] = include_bytes!("../../../assets/icons/trash.svg");
 const HISTORY_ICON: &[u8] = include_bytes!("../../../assets/icons/clock.svg");
+const MAP_ICON: &[u8] = include_bytes!("../../../assets/icons/network.svg");
 
 /// Queries the history menu lists.
 pub(crate) const HISTORY_MENU_SIZE: usize = 20;
@@ -96,6 +99,14 @@ pub(crate) fn light(connecting: bool, connected: bool) -> Light {
     }
 }
 
+/// Which main view is active beside the schema browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TabMode {
+    #[default]
+    Query,
+    SchemaMap,
+}
+
 /// What a tab asks of the workspace.
 pub(crate) enum TabEvent {
     /// The editor now holds this SQL.
@@ -110,6 +121,8 @@ pub(crate) enum TabEvent {
     Connected(Result<(), SharedString>),
     /// The connection may have closed: look again at which pools are open.
     ConnectionChanged,
+    /// Open the AI chat panel and optionally send a starter prompt.
+    AskAgent(Option<String>),
 }
 
 /// A query currently running on this tab. Dropping it cancels the query so closing
@@ -135,6 +148,8 @@ pub(crate) struct ConnectionTab {
     pub(crate) results: Entity<TableState<ResultsDelegate>>,
     pub(crate) row_detail: Entity<RowDetail>,
     pub(crate) schema: Entity<SchemaPanel>,
+    pub(crate) schema_map: Entity<SchemaMapPanel>,
+    pub(crate) mode: TabMode,
     pub(crate) status: Status,
     /// On MongoDB and DocumentDB, whether the server refuses this connection's writes,
     /// as the last run found; `None` until known.
@@ -185,6 +200,7 @@ impl ConnectionTab {
         });
         // Given its connection by `start`, as loading it opens a pool.
         let schema = cx.new(|cx| SchemaPanel::new(db.clone(), names.clone(), window, cx));
+        let schema_map = cx.new(|cx| SchemaMapPanel::new(db.clone(), window, cx));
         let results = cx.new(|cx| TableState::new(ResultsDelegate::default(), window, cx));
         let row_detail = cx.new(|cx| RowDetail::new(window, cx));
         let _subscriptions = vec![
@@ -224,6 +240,23 @@ impl ConnectionTab {
                     RowDetailEvent::Close => this.close_row_detail(cx),
                 },
             ),
+            cx.subscribe(
+                &schema_map,
+                |this, _, event: &SchemaMapEvent, cx| match event {
+                    SchemaMapEvent::TablesChanged(keys) => {
+                        let keys = keys.clone();
+                        this.schema
+                            .update(cx, |schema, cx| schema.set_mapped_tables(keys, cx));
+                        cx.notify();
+                    }
+                    SchemaMapEvent::ZoomChanged => {
+                        cx.notify();
+                    }
+                    SchemaMapEvent::AskAgent(prompt) => {
+                        cx.emit(TabEvent::AskAgent(prompt.clone()));
+                    }
+                },
+            ),
         ];
         Self {
             db,
@@ -234,6 +267,8 @@ impl ConnectionTab {
             results,
             row_detail,
             schema,
+            schema_map,
+            mode: TabMode::Query,
             status: Status::Idle,
             server_read_only: None,
             connecting: false,
@@ -276,6 +311,16 @@ impl ConnectionTab {
         editor.lsp_mut().completion_provider = provider;
     }
 
+    fn set_mode(&mut self, mode: TabMode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            let map_mode = mode == TabMode::SchemaMap;
+            self.schema
+                .update(cx, |schema, cx| schema.set_map_mode(map_mode, cx));
+            cx.notify();
+        }
+    }
+
     fn on_schema_event(
         &mut self,
         _: &Entity<SchemaPanel>,
@@ -287,6 +332,7 @@ impl ConnectionTab {
             // Ignored while a query runs: it would replace the SQL and not run.
             SchemaEvent::Preview(_) if !self.can_run() => {}
             SchemaEvent::Preview(sql) => {
+                self.set_mode(TabMode::Query, cx);
                 self.editor
                     .update(cx, |editor, cx| editor.set_value(sql.clone(), window, cx));
                 self.remember_draft(cx);
@@ -294,6 +340,7 @@ impl ConnectionTab {
             }
             // To read beside the results; the editor keeps what was typed.
             SchemaEvent::Show { title, text } => {
+                self.set_mode(TabMode::Query, cx);
                 let (title, text) = (title.clone(), text.clone());
                 self.results
                     .update(cx, |table, cx| table.clear_selection(cx));
@@ -304,6 +351,7 @@ impl ConnectionTab {
             }
             // Not run: the user reads it, fills it in, and presses Run.
             SchemaEvent::Insert(sql) => {
+                self.set_mode(TabMode::Query, cx);
                 self.editor
                     .update(cx, |editor, cx| editor.set_value(sql.clone(), window, cx));
                 self.remember_draft(cx);
@@ -319,6 +367,21 @@ impl ConnectionTab {
                     self.status = Status::Failed(message.clone().into());
                     cx.notify();
                 }
+            }
+            SchemaEvent::ToggleMap(table_ref) => {
+                let key = table_ref.clone();
+                let was_mapped = self.schema_map.read(cx).mapped_table_keys().contains(&key);
+                self.schema_map
+                    .update(cx, |map, cx| map.toggle_table(key, cx));
+                if !was_mapped {
+                    self.set_mode(TabMode::SchemaMap, cx);
+                }
+                cx.notify();
+            }
+            SchemaEvent::TablesLoaded(tables) => {
+                let tables = tables.clone();
+                self.schema_map
+                    .update(cx, |map, cx| map.set_known_tables(tables, cx));
             }
         }
     }
@@ -386,8 +449,32 @@ impl ConnectionTab {
     fn load_schema(&mut self, cx: &mut Context<Self>) {
         self.started = true;
         let conn = self.conn.clone();
-        self.schema
-            .update(cx, |schema, cx| schema.set_connection(Some(conn), cx));
+        self.schema.update(cx, |schema, cx| {
+            schema.set_connection(Some(conn.clone()), cx)
+        });
+        self.schema_map
+            .update(cx, |map, cx| map.set_connection(conn, cx));
+    }
+
+    pub(crate) fn applied_schema_map_revision(&self, cx: &App) -> u64 {
+        self.schema_map.read(cx).applied_revision()
+    }
+
+    /// Applies a schema map written by an external process (such as `tuplebase-mcp`).
+    /// Switches the tab to Schema Map view when updated by an agent.
+    pub(crate) fn apply_external_schema_map(
+        &mut self,
+        incoming: SchemaMap,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let by_agent = incoming.updated_by == UpdatedBy::Agent;
+        let changed = self
+            .schema_map
+            .update(cx, |map, cx| map.apply_external_map(incoming, cx));
+        if changed && by_agent {
+            self.set_mode(TabMode::SchemaMap, cx);
+        }
+        changed
     }
 
     /// Opens a pool, or checks the one open; the workspace shows the answer.
@@ -811,37 +898,169 @@ impl Render for ConnectionTab {
                             )
                         },
                     )
+                    .child(div().w(px(1.0)).h(px(18.0)).mx_1().bg(border))
+                    .child({
+                        let map_count = self.schema_map.read(cx).table_count();
+                        let map_label = if map_count > 0 {
+                            format!("Map · {map_count}")
+                        } else {
+                            "Map".to_owned()
+                        };
+                        let is_query = self.mode == TabMode::Query;
+                        let is_map = self.mode == TabMode::SchemaMap;
+                        h_flex()
+                            .id("mode-switch")
+                            .test_support()
+                            .p(px(2.0))
+                            .gap(px(2.0))
+                            .rounded_md()
+                            .bg(muted_bg)
+                            .border_1()
+                            .border_color(border)
+                            .child(
+                                Button::new("mode-query")
+                                    .cursor_pointer()
+                                    .ghost()
+                                    .small()
+                                    .selected(is_query)
+                                    .icon(IconName::FileText)
+                                    .label("Query")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_mode(TabMode::Query, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mode-schema-map")
+                                    .cursor_pointer()
+                                    .ghost()
+                                    .small()
+                                    .selected(is_map)
+                                    .icon(Icon::default().data(MAP_ICON))
+                                    .label(map_label)
+                                    .tooltip("Database map")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_mode(TabMode::SchemaMap, cx);
+                                    })),
+                            )
+                    })
                     .child(div().flex_1())
-                    .child(
-                        Button::new("history")
-                            .cursor_pointer()
-                            .ghost()
-                            .small()
-                            .icon(Icon::default().data(HISTORY_ICON))
-                            .tooltip("Query history")
-                            .dropdown_menu(move |mut menu, _, cx| {
-                                // Wide enough for a label at any text size; the menu
-                                // doesn't cut a label that is longer than it is.
-                                menu = menu.max_w(cx.theme().font_size * HISTORY_MENU_EMS);
-                                if history.is_empty() {
-                                    menu = menu.label("No queries yet");
-                                }
-                                for sql in &history {
-                                    let (this, query) = (this.clone(), sql.clone());
-                                    menu =
-                                        menu.item(PopupMenuItem::new(history_label(sql)).on_click(
-                                            move |_, window, cx| {
-                                                let query = query.clone();
-                                                this.update(cx, |this, cx| {
-                                                    this.show_history_query(query, window, cx);
-                                                })
-                                                .ok();
-                                            },
-                                        ));
-                                }
-                                menu
-                            }),
-                    )
+                    .when(self.mode == TabMode::Query, |el| {
+                        el.child(
+                            Button::new("history")
+                                .cursor_pointer()
+                                .ghost()
+                                .small()
+                                .icon(Icon::default().data(HISTORY_ICON))
+                                .tooltip("Query history")
+                                .dropdown_menu(move |mut menu, _, cx| {
+                                    // Wide enough for a label at any text size; the menu
+                                    // doesn't cut a label that is longer than it is.
+                                    menu = menu.max_w(cx.theme().font_size * HISTORY_MENU_EMS);
+                                    if history.is_empty() {
+                                        menu = menu.label("No queries yet");
+                                    }
+                                    for sql in &history {
+                                        let (this, query) = (this.clone(), sql.clone());
+                                        menu = menu.item(
+                                            PopupMenuItem::new(history_label(sql)).on_click(
+                                                move |_, window, cx| {
+                                                    let query = query.clone();
+                                                    this.update(cx, |this, cx| {
+                                                        this.show_history_query(query, window, cx);
+                                                    })
+                                                    .ok();
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        )
+                    })
+                    .when(self.mode == TabMode::SchemaMap, |el| {
+                        let map_empty = self.schema_map.read(cx).table_count() == 0;
+                        let zoom_pct = format!("{}%", self.schema_map.read(cx).zoom_percent());
+                        el.child(
+                            h_flex()
+                                .id("schema-map-toolbar")
+                                .test_support()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("map-auto-layout")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Layout")
+                                        .tooltip("Re-arrange tables automatically")
+                                        .disabled(map_empty)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.schema_map
+                                                .update(cx, |map, cx| map.auto_layout_and_fit(cx));
+                                        })),
+                                )
+                                .child(
+                                    Button::new("map-fit")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .small()
+                                        .label("Fit")
+                                        .tooltip("Fit all tables in view")
+                                        .disabled(map_empty)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.schema_map.update(cx, |map, cx| map.fit(cx));
+                                        })),
+                                )
+                                .child(div().w(px(1.0)).h(px(16.0)).bg(border))
+                                .child(
+                                    Button::new("map-zoom-out")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .small()
+                                        .label("−")
+                                        .tooltip("Zoom out")
+                                        .disabled(map_empty)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.schema_map.update(cx, |map, cx| map.zoom_out(cx));
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(40.0))
+                                        .text_center()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(muted)
+                                        .child(zoom_pct),
+                                )
+                                .child(
+                                    Button::new("map-zoom-in")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .small()
+                                        .label("+")
+                                        .tooltip("Zoom in")
+                                        .disabled(map_empty)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.schema_map.update(cx, |map, cx| map.zoom_in(cx));
+                                        })),
+                                )
+                                .child(
+                                    Button::new("map-clear")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .small()
+                                        .label("Clear")
+                                        .tooltip("Clear map")
+                                        .disabled(map_empty)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.schema_map.update(cx, |map, cx| map.clear(cx));
+                                        })),
+                                )
+                                .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(border)),
+                        )
+                    })
                     .child(
                         Button::new("edit")
                             .cursor_pointer()
@@ -860,25 +1079,27 @@ impl Render for ConnectionTab {
                             .tooltip("Delete connection")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Delete))),
                     )
-                    .child(match &self.running {
-                        Some(running) => Button::new("stop")
-                            .cursor_pointer()
-                            .danger()
-                            .small()
-                            .icon(IconName::Square)
-                            .label("Stop")
-                            .tooltip(STOP_HINT)
-                            .loading(running.stopping)
-                            .on_click(cx.listener(|this, _, _, cx| this.stop_query(cx))),
-                        None => Button::new("run")
-                            .cursor_pointer()
-                            .primary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label("Run")
-                            .tooltip(RUN_HINT)
-                            .loading(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.run_query(cx))),
+                    .when(self.mode == TabMode::Query, |el| {
+                        el.child(match &self.running {
+                            Some(running) => Button::new("stop")
+                                .cursor_pointer()
+                                .danger()
+                                .small()
+                                .icon(IconName::Square)
+                                .label("Stop")
+                                .tooltip(STOP_HINT)
+                                .loading(running.stopping)
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_query(cx))),
+                            None => Button::new("run")
+                                .cursor_pointer()
+                                .primary()
+                                .small()
+                                .icon(IconName::Play)
+                                .label("Run")
+                                .tooltip(RUN_HINT)
+                                .loading(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.run_query(cx))),
+                        })
                     }),
             )
             .child(
@@ -887,13 +1108,19 @@ impl Render for ConnectionTab {
                         .on_resize(self.remember_panel_sizes(&[Panel::Schema], cx))
                         .child(self.sized_panel(Panel::Schema).child(self.schema.clone()))
                         .child(
-                            resizable_panel().child(
-                                v_flex()
+                            resizable_panel().child(match self.mode {
+                                TabMode::Query => v_flex()
                                     .size_full()
                                     .min_w_0()
                                     .child(div().flex_1().min_h_0().child(editor_and_results))
-                                    .child(render_status(&self.status, cx)),
-                            ),
+                                    .child(render_status(&self.status, cx))
+                                    .into_any_element(),
+                                TabMode::SchemaMap => div()
+                                    .size_full()
+                                    .min_w_0()
+                                    .child(self.schema_map.clone())
+                                    .into_any_element(),
+                            }),
                         ),
                 ),
             )
@@ -2391,5 +2618,145 @@ mod tests {
         });
         assert!(cancel.is_cancelled());
         cx.update(|cx| assert!(tab.read(cx).running.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn schema_map_mode_toggles_and_manual_tree_buttons_add_and_remove_tables(
+        cx: &mut TestAppContext,
+    ) {
+        use tuplebase_core::db::TableInfo;
+        let (handle, _, tab) = open_db(cx);
+
+        // Populate the schema browser with two tables.
+        cx.update(|cx| {
+            let schema = tab.read(cx).schema.clone();
+            schema.update(cx, |s, cx| {
+                let load = s.loading;
+                s.finish_loading(
+                    load,
+                    Ok((
+                        vec![
+                            TableInfo {
+                                schema: "public".into(),
+                                name: "members".into(),
+                                kind: "BASE TABLE".into(),
+                            },
+                            TableInfo {
+                                schema: "public".into(),
+                                name: "orders".into(),
+                                kind: "BASE TABLE".into(),
+                            },
+                        ],
+                        vec![],
+                        vec![],
+                    )),
+                    cx,
+                );
+            });
+        });
+
+        // Starts in Query mode; switching to Map shows the empty-state picker with no
+        // tables pre-rendered, and clicking a table in the picker adds only that table.
+        window_action(handle, cx, |window, cx| {
+            assert!(window.try_find("schema-map").is_none());
+            window.click("mode-schema-map", cx);
+        });
+        window_action(handle, cx, |window, cx| {
+            assert!(window.find("schema-map").visible());
+            assert!(window.find("schema-map-empty").visible());
+            window.click("picker-add-public-members", cx);
+        });
+        window_action(handle, cx, |window, _| {
+            assert!(window.find("schema-map").visible());
+            assert!(window.find("map-card-public-members").visible());
+            assert!(window.try_find("map-card-public-orders").is_none());
+            assert!(window.try_find("schema-map-empty").is_none());
+        });
+
+        // Clicking the sidebar checkmark removes `members` from the map.
+        window_action(handle, cx, |window, cx| {
+            window.click("map-table-public-members", cx);
+        });
+        window_action(handle, cx, |window, _| {
+            assert!(window.try_find("map-card-public-members").is_none());
+            assert!(window.find("schema-map-empty").visible());
+        });
+
+        // Adding from the left schema tree also adds just that table.
+        window_action(handle, cx, |window, cx| {
+            window.click("map-table-public-orders", cx);
+        });
+        window_action(handle, cx, |window, _| {
+            assert!(window.find("map-card-public-orders").visible());
+        });
+
+        // Switching back to Query mode hides the canvas again.
+        window_action(handle, cx, |window, cx| {
+            window.click("mode-query", cx);
+        });
+        window_action(handle, cx, |window, _| {
+            assert!(window.try_find("schema-map").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn agent_schema_map_update_switches_to_map_and_renders_cards_and_header(
+        cx: &mut TestAppContext,
+    ) {
+        use tuplebase_core::schema_map::{
+            MapRelation, MapTable, RelationSource, SchemaMap, SchemaMapUpdate, TableRef,
+            UpdateMode, UpdatedBy,
+        };
+        let (handle, _, tab) = open_db(cx);
+
+        let mut incoming = SchemaMap::default();
+        incoming.apply_update(SchemaMapUpdate {
+            mode: UpdateMode::Replace,
+            title: Some("Member Model".into()),
+            summary: Some("Core member account and order tables.".into()),
+            focus: Some(TableRef::new("public", "members")),
+            tables: vec![
+                MapTable {
+                    note: Some("Member profile".into()),
+                    ..MapTable::new("public", "members")
+                },
+                MapTable::new("public", "orders"),
+            ],
+            relations: vec![MapRelation {
+                from_schema: "public".into(),
+                from_table: "orders".into(),
+                from_column: "member_id".into(),
+                to_schema: "public".into(),
+                to_table: "members".into(),
+                to_column: "id".into(),
+                source: RelationSource::Inferred,
+                name: None,
+                label: Some("belongs to".into()),
+                cardinality: Some("N:1".into()),
+                note: Some("Logical join on member_id".into()),
+            }],
+            updated_by: UpdatedBy::Agent,
+        });
+
+        cx.update(|cx| {
+            tab.update(cx, |this, cx| {
+                assert!(this.apply_external_schema_map(incoming, cx));
+            });
+        });
+
+        window_action(handle, cx, |window, _| {
+            assert!(window.find("schema-map").visible());
+            assert!(window.find("schema-map-header").visible());
+            assert!(window.find("schema-map-toolbar").visible());
+            assert!(window.find("map-card-public-members").visible());
+            assert!(window.find("map-card-public-orders").visible());
+        });
+
+        window_action(handle, cx, |window, cx| {
+            window.click("map-clear", cx);
+        });
+        window_action(handle, cx, |window, _| {
+            assert!(window.find("schema-map-empty").visible());
+        });
     }
 }

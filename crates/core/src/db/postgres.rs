@@ -13,8 +13,8 @@ use sqlx::{Executor, Row, TypeInfo, ValueRef};
 use super::connect::{extra_roots, pool_options};
 use super::decode::{bytes, decode_first, fallback, float, text, type_name_or_return};
 use super::{
-    Dialect, ObjectInfo, ObjectKind, ParamMode, Parameter, Source, call_head, objects, parameters,
-    sql_comment, unsupported,
+    Dialect, ForeignKey, ObjectInfo, ObjectKind, ParamMode, Parameter, PrimaryKey, SchemaRelations,
+    Source, call_head, objects, parameters, sql_comment, unsupported,
 };
 use crate::config::{Adapter, Connection, TlsMode};
 
@@ -199,6 +199,70 @@ pub(super) async fn columns(
     .bind(table)
     .fetch_all(pool)
     .await?)
+}
+
+/// Foreign keys and primary keys across user schemas, read directly from `pg_catalog`
+/// so large schemas stay fast.
+pub(super) async fn relationships(pool: &PgPool) -> Result<SchemaRelations> {
+    let fk_rows: Vec<(String, String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT con.conname::text, \
+                fn.nspname::text, fc.relname::text, fa.attname::text, \
+                tn.nspname::text, tc.relname::text, ta.attname::text \
+         FROM pg_catalog.pg_constraint con \
+         JOIN pg_catalog.pg_class fc ON fc.oid = con.conrelid \
+         JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+         JOIN pg_catalog.pg_class tc ON tc.oid = con.confrelid \
+         JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace \
+         JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(fatt, tatt, ord) ON true \
+         JOIN pg_catalog.pg_attribute fa ON fa.attrelid = con.conrelid AND fa.attnum = k.fatt \
+         JOIN pg_catalog.pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = k.tatt \
+         WHERE con.contype = 'f' \
+           AND fn.nspname NOT IN ('pg_catalog', 'information_schema') \
+         ORDER BY 2, 3, 1, k.ord",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let pk_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT n.nspname::text, c.relname::text, a.attname::text \
+         FROM pg_catalog.pg_constraint con \
+         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(att, ord) ON true \
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.att \
+         WHERE con.contype = 'p' \
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+         ORDER BY 1, 2, k.ord",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(SchemaRelations {
+        foreign_keys: fk_rows
+            .into_iter()
+            .map(
+                |(name, from_schema, from_table, from_column, to_schema, to_table, to_column)| {
+                    ForeignKey {
+                        name,
+                        from_schema,
+                        from_table,
+                        from_column,
+                        to_schema,
+                        to_table,
+                        to_column,
+                    }
+                },
+            )
+            .collect(),
+        primary_keys: pk_rows
+            .into_iter()
+            .map(|(schema, table, column)| PrimaryKey {
+                schema,
+                table,
+                column,
+            })
+            .collect(),
+    })
 }
 
 pub(super) async fn list_objects(pool: &PgPool) -> Vec<ObjectInfo> {

@@ -15,6 +15,7 @@ mod run_button;
 mod runtime;
 mod saving;
 mod schema;
+mod schema_map;
 mod theme;
 mod tree_nav;
 mod workspace;

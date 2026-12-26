@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tuplebase_core::config::{Connection, Family};
 use tuplebase_core::db::{ColumnInfo, Db, ObjectInfo, ObjectKind, TableInfo};
+use tuplebase_core::schema_map::TableRef;
 
 use crate::completions::SchemaNames;
 use crate::runtime::io;
@@ -295,6 +296,10 @@ pub enum SchemaEvent {
     /// Show this text to read, not to run, such as a document engine's index or view
     /// definition, under this title.
     Show { title: String, text: String },
+    /// Add or remove this table from the connection's visual Schema Map.
+    ToggleMap(TableRef),
+    /// The connection's table list finished loading.
+    TablesLoaded(Vec<TableInfo>),
 }
 
 pub struct SchemaPanel {
@@ -313,6 +318,10 @@ pub struct SchemaPanel {
     pub(crate) expanded: HashMap<TableKey, Columns>,
     /// Document engines: the collections whose "Indexes" group is open.
     pub(crate) open_indexes: HashSet<TableKey>,
+    /// Tables currently placed on this connection's visual Schema Map.
+    mapped_tables: HashSet<TableRef>,
+    /// Whether the connection tab is currently showing the Schema Map view.
+    map_mode: bool,
     filter: Entity<InputState>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -358,6 +367,8 @@ impl SchemaPanel {
             open_groups: HashSet::new(),
             expanded: HashMap::new(),
             open_indexes: HashSet::new(),
+            mapped_tables: HashSet::new(),
+            map_mode: false,
             filter,
             scroll: UniformListScrollHandle::new(),
             focus,
@@ -425,9 +436,10 @@ impl SchemaPanel {
                     .map(|t| (t.schema.clone(), t.name.clone()))
                     .collect();
                 self.names.borrow_mut().set(names, columns);
-                self.tables = tables;
+                self.tables = tables.clone();
                 self.objects = objects;
                 self.load = Load::Ready;
+                cx.emit(SchemaEvent::TablesLoaded(tables));
             }
             Err(_) => {
                 self.tables.clear();
@@ -441,6 +453,22 @@ impl SchemaPanel {
     /// Drops the definition or call still loading, as when the editor has changed.
     pub fn forget_lookup(&mut self) {
         self.looking_up += 1;
+    }
+
+    /// Updates which tables show the "on Schema Map" marker beside them.
+    pub(crate) fn set_mapped_tables(&mut self, mapped: HashSet<TableRef>, cx: &mut Context<Self>) {
+        if self.mapped_tables != mapped {
+            self.mapped_tables = mapped;
+            cx.notify();
+        }
+    }
+
+    /// Shows the `+` map toggle permanently beside every table while Schema Map mode is active.
+    pub(crate) fn set_map_mode(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.map_mode != active {
+            self.map_mode = active;
+            cx.notify();
+        }
     }
 
     /// Whether the connection is a document or key-value engine, such as MongoDB or
@@ -871,6 +899,10 @@ impl SchemaPanel {
                 let id = format!("table-{}-{}", key.schema, key.table);
                 let group = SharedString::from(format!("row-{id}"));
                 let preview_key = key.clone();
+                let map_ref = TableRef::new(key.schema.clone(), key.table.clone());
+                let on_map = self.mapped_tables.contains(&map_ref);
+                let map_key_for_btn = key.clone();
+                let map_ref_for_btn = map_ref.clone();
                 let view = ObjectInfo {
                     schema: key.schema.clone(),
                     kind: ObjectKind::View,
@@ -902,6 +934,38 @@ impl SchemaPanel {
                     .when(is_view, |el| {
                         el.child(div().text_xs().text_color(muted).child("view"))
                     })
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .when(!on_map && !self.map_mode, |el| {
+                                el.invisible().group_hover(group.clone(), |s| s.visible())
+                            })
+                            .child({
+                                let button = Button::new(SharedString::from(format!("map-{id}")))
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .tooltip(if on_map {
+                                        "Remove from Database map"
+                                    } else {
+                                        "Add to Database map"
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        let target = Target::Table(map_key_for_btn.clone());
+                                        this.take_cursor(target, window, cx);
+                                        cx.emit(SchemaEvent::ToggleMap(map_ref_for_btn.clone()));
+                                    }));
+                                if on_map {
+                                    button
+                                        .ghost()
+                                        .icon(Icon::new(IconName::Check).text_color(theme.primary))
+                                } else if self.map_mode {
+                                    button.outline().label("Add to map")
+                                } else {
+                                    button.ghost().icon(IconName::Plus)
+                                }
+                            }),
+                    )
                     .child(
                         h_flex()
                             .flex_none()
@@ -1100,6 +1164,18 @@ impl Render for SchemaPanel {
         };
         v_flex()
             .size_full()
+            .when(self.map_mode, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .pt_2p5()
+                        .pb_1()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child("Database map"),
+                )
+            })
             .child(
                 h_flex()
                     .p_2()

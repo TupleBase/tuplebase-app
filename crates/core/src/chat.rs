@@ -28,7 +28,10 @@ const MAX_INPUT_CHARS: usize = 300;
 const INSTRUCTIONS: &str = "You are answering in the chat panel of TupleBase, a database client. \
     Your only tools are TupleBase's: they reach the databases the user saved in the app. \
     Work only on the connections open in the app: call list_open_connections first, and if \
-    none is open ask the user to open one. Keep answers short.";
+    none is open ask the user to open one. When the user asks to explore, visualize or explain \
+    a schema or model around a table or domain, use list_tables, list_relationships and \
+    describe_table, then call show_schema_map so the app renders the relationships visually \
+    on screen alongside your concise explanation. Keep answers short.";
 
 /// Something the agent did while answering.
 #[derive(Debug, Clone, PartialEq, Eq)]

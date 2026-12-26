@@ -10,6 +10,7 @@ pub mod db;
 pub mod mcp_status;
 pub mod mongo_shell;
 pub mod safety;
+pub mod schema_map;
 pub mod secrets;
 pub mod ssh;
 pub mod state;

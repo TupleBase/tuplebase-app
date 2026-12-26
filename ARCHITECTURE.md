@@ -43,6 +43,7 @@ scripts/                   install, packaging, release helpers
 | `credentials`  | the password each auth method signs in with               | `config` `secrets` `cloud`                              |
 | `mcp_status`   | heartbeat files of running MCP servers                    | `config`                                                |
 | `app_status`   | the file naming the connections open in the app           | `config`                                                |
+| `schema_map`   | visual schema map state, automatic layout and app/MCP sync file | `config`                                          |
 | `updates`      | the GitHub release check                                  | `config`                                                |
 | `db`           | the database API, pools, running SQL, Mongo shell commands and PartiQL, the read-only guard | `config` `ssh` `safety` `mongo_shell` |
 | `db/connect`   | opening a pool, for every engine: credentials, tunnel, token renewal, RDS authorities, pool size | `config` `secrets` `ssh` `credentials` `cloud`, and `db` |
@@ -98,6 +99,7 @@ scripts/                   install, packaging, release helpers
 | `aws_picker`            | finding a database in AWS to fill in the form              |
 | `dialogs`               | the close icon and confirm buttons the app's dialogs share |
 | `schema`                | the schema browser                                         |
+| `schema_map`            | the interactive visual schema map canvas                   |
 | `results`               | the table that shows a query result                        |
 | `row_detail`            | the panel that shows one result row field by field         |
 | `chat`                  | the chat panel                                             |
