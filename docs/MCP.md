@@ -45,6 +45,9 @@ running. Agents start it when they need it, so grey is normal when none is activ
 | `list_open_connections` | none                             | whether the app is running, and the connections open in it |
 | `list_tables`           | `connection`                     | tables and views with their schema; collections per database; DynamoDB tables and indexes |
 | `describe_table`        | `connection`, `table`, `schema?` | column names, types, nullability; sampled fields or attributes on document and key-value engines |
+| `list_relationships`    | `connection`, `schema?`, `table?` | foreign keys and primary keys across SQL schemas, optionally filtered to one schema or table |
+| `show_schema_map`       | `connection`, `tables`, `title?`, `summary?`, `focus?`, `inferred_relationships?`, `mode?`, `include_foreign_keys?` | renders or updates the interactive Schema Map live in the open TupleBase app (solid lines for DB FKs, dashed lines for AI-inferred links) |
+| `get_schema_map`        | `connection`                     | tables, notes and relationships currently shown on the connection's Schema Map |
 | `run_query`             | `connection`, `sql`              | one statement in the connection's `query_language`: columns and rows, documents, or the affected row count |
 | `find`                  | `connection`, `database?`, `collection`, `filter?`, `projection?`, `sort?`, `limit?` | MongoDB and DocumentDB only: documents. Always read-only |
 | `aggregate`             | `connection`, `database?`, `collection`, `pipeline` | MongoDB and DocumentDB only: documents. Always read-only |

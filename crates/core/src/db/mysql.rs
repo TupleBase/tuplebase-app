@@ -16,8 +16,8 @@ use sqlx::{AssertSqlSafe, Column, Executor, Row, TypeInfo, ValueRef};
 use super::connect::{extra_roots, pool_options};
 use super::decode::{bytes, decode_first, fallback, float, text, type_name_or_return};
 use super::{
-    Dialect, ObjectInfo, ObjectKind, ParamMode, Parameter, Source, call_head, objects, parameters,
-    sql_comment, unsupported,
+    Dialect, ForeignKey, ObjectInfo, ObjectKind, ParamMode, Parameter, PrimaryKey, SchemaRelations,
+    Source, call_head, objects, parameters, sql_comment, unsupported,
 };
 use crate::config::{Adapter, Auth, Connection, TlsMode};
 
@@ -180,6 +180,59 @@ pub(super) async fn columns(
     .bind(table)
     .fetch_all(pool)
     .await?)
+}
+
+/// Foreign keys and primary keys across user databases.
+pub(super) async fn relationships(pool: &MySqlPool) -> Result<SchemaRelations> {
+    let fk_rows: Vec<(String, String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT CAST(constraint_name AS CHAR), \
+                CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
+                CAST(referenced_table_schema AS CHAR), CAST(referenced_table_name AS CHAR), \
+                CAST(referenced_column_name AS CHAR) \
+         FROM information_schema.key_column_usage \
+         WHERE referenced_table_name IS NOT NULL \
+           AND table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
+         ORDER BY 2, 3, 1, ordinal_position",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let pk_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(column_name AS CHAR) \
+         FROM information_schema.key_column_usage \
+         WHERE constraint_name = 'PRIMARY' \
+           AND table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
+         ORDER BY 1, 2, ordinal_position",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(SchemaRelations {
+        foreign_keys: fk_rows
+            .into_iter()
+            .map(
+                |(name, from_schema, from_table, from_column, to_schema, to_table, to_column)| {
+                    ForeignKey {
+                        name,
+                        from_schema,
+                        from_table,
+                        from_column,
+                        to_schema,
+                        to_table,
+                        to_column,
+                    }
+                },
+            )
+            .collect(),
+        primary_keys: pk_rows
+            .into_iter()
+            .map(|(schema, table, column)| PrimaryKey {
+                schema,
+                table,
+                column,
+            })
+            .collect(),
+    })
 }
 
 pub(super) async fn list_objects(pool: &MySqlPool) -> Vec<ObjectInfo> {

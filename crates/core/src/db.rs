@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::TryStreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::mysql::MySqlPool;
 use sqlx::pool::PoolConnection;
@@ -342,6 +342,34 @@ pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,
     pub nullable: bool,
+}
+
+/// A foreign key column pair from `from_schema.from_table.from_column` to
+/// `to_schema.to_table.to_column`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ForeignKey {
+    pub name: String,
+    pub from_schema: String,
+    pub from_table: String,
+    pub from_column: String,
+    pub to_schema: String,
+    pub to_table: String,
+    pub to_column: String,
+}
+
+/// One column belonging to a table's primary key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PrimaryKey {
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+}
+
+/// Foreign keys and primary keys across the connection's tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaRelations {
+    pub foreign_keys: Vec<ForeignKey>,
+    pub primary_keys: Vec<PrimaryKey>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1142,6 +1170,19 @@ impl Db {
             Pool::Mongo(p) => mongo::list_objects(&p).await,
             Pool::Dynamo(p) => dynamo::list_objects(&p).await,
         })
+    }
+
+    /// Foreign keys and primary keys across the connection's user schemas.
+    /// Document and key-value engines have no database-enforced foreign keys and return
+    /// an empty set.
+    pub async fn list_relationships(&self, conn: &Connection) -> Result<SchemaRelations> {
+        match self.pool(conn).await? {
+            Pool::Pg(p) => postgres::relationships(&p).await,
+            Pool::My(p) => mysql::relationships(&p).await,
+            Pool::Sqlite(p) => sqlite::relationships(&p.main).await,
+            Pool::Redshift(p) => redshift::relationships(&p).await,
+            Pool::Mongo(_) | Pool::Dynamo(_) => Ok(SchemaRelations::default()),
+        }
     }
 
     /// Columns of `table`; `schema` defaults to `public` (PostgreSQL, Redshift) or the

@@ -2,6 +2,7 @@
 //! object sources and value decoding. SQLite has no
 //! functions or procedures to call.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::ptr;
 use std::sync::Arc;
@@ -17,7 +18,10 @@ use sqlx::{Executor, Row, TypeInfo, ValueRef};
 
 use super::connect::pool_options;
 use super::decode::{bytes, decode_first, fallback, float, type_name_or_return};
-use super::{Dialect, ObjectInfo, ObjectKind, Source, objects, unsupported};
+use super::{
+    Dialect, ForeignKey, ObjectInfo, ObjectKind, PrimaryKey, SchemaRelations, Source, objects,
+    unsupported,
+};
 use crate::config::Connection;
 use crate::ssh;
 
@@ -167,6 +171,72 @@ pub(super) async fn columns(
         .collect())
 }
 
+/// Foreign keys and primary keys in the `main` schema.
+pub(super) async fn relationships(pool: &SqlitePool) -> Result<SchemaRelations> {
+    let pk_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT m.name, ti.name \
+         FROM sqlite_master m \
+         JOIN pragma_table_info(m.name) ti \
+         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND ti.pk > 0 \
+         ORDER BY m.name, ti.pk",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    // Map table -> ordered PK columns so FKs that omit the target column (`REFERENCES t`)
+    // resolve cleanly to the referenced table's primary key.
+    let mut pks_by_table: HashMap<String, Vec<String>> = HashMap::new();
+    let mut primary_keys = Vec::with_capacity(pk_rows.len());
+    for (table, column) in pk_rows {
+        pks_by_table
+            .entry(table.to_lowercase())
+            .or_default()
+            .push(column.clone());
+        primary_keys.push(PrimaryKey {
+            schema: "main".to_owned(),
+            table,
+            column,
+        });
+    }
+
+    let fk_rows: Vec<(String, i64, i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT m.name, fk.id, fk.seq, fk.\"from\", fk.\"table\", fk.\"to\" \
+         FROM sqlite_master m \
+         JOIN pragma_foreign_key_list(m.name) fk \
+         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' \
+         ORDER BY m.name, fk.id, fk.seq",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let foreign_keys = fk_rows
+        .into_iter()
+        .map(|(from_table, id, seq, from_column, to_table, to_column)| {
+            let to_column = to_column.unwrap_or_else(|| {
+                pks_by_table
+                    .get(&to_table.to_lowercase())
+                    .and_then(|cols| cols.get(seq as usize).or_else(|| cols.first()))
+                    .cloned()
+                    .unwrap_or_default()
+            });
+            ForeignKey {
+                name: format!("fk_{from_table}_{id}"),
+                from_schema: "main".to_owned(),
+                from_table,
+                from_column,
+                to_schema: "main".to_owned(),
+                to_table,
+                to_column,
+            }
+        })
+        .collect();
+
+    Ok(SchemaRelations {
+        foreign_keys,
+        primary_keys,
+    })
+}
+
 pub(super) async fn list_objects(pool: &SqlitePool) -> Vec<ObjectInfo> {
     let mut found = Vec::new();
     for &(kind, sql) in DIALECT.objects {
@@ -314,5 +384,70 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn relationships_reads_primary_keys_foreign_keys_and_self_references() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().in_memory(true))
+            .await
+            .unwrap();
+        pool.execute(
+            "CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE employees (
+                 id INTEGER PRIMARY KEY,
+                 dept_id INTEGER NOT NULL REFERENCES departments(id),
+                 manager_id INTEGER REFERENCES employees
+             );
+             CREATE TABLE memberships (
+                 org_id INTEGER NOT NULL,
+                 user_id INTEGER NOT NULL,
+                 PRIMARY KEY (org_id, user_id)
+             );",
+        )
+        .await
+        .unwrap();
+
+        let rels = relationships(&pool).await.unwrap();
+        assert_eq!(
+            rels.primary_keys,
+            vec![
+                PrimaryKey {
+                    schema: "main".into(),
+                    table: "departments".into(),
+                    column: "id".into(),
+                },
+                PrimaryKey {
+                    schema: "main".into(),
+                    table: "employees".into(),
+                    column: "id".into(),
+                },
+                PrimaryKey {
+                    schema: "main".into(),
+                    table: "memberships".into(),
+                    column: "org_id".into(),
+                },
+                PrimaryKey {
+                    schema: "main".into(),
+                    table: "memberships".into(),
+                    column: "user_id".into(),
+                },
+            ]
+        );
+        assert_eq!(rels.foreign_keys.len(), 2);
+        assert!(rels.foreign_keys.iter().any(|fk| {
+            fk.from_table == "employees"
+                && fk.from_column == "dept_id"
+                && fk.to_table == "departments"
+                && fk.to_column == "id"
+        }));
+        // Omitted target column (`REFERENCES employees`) resolves to `employees.id`.
+        assert!(rels.foreign_keys.iter().any(|fk| {
+            fk.from_table == "employees"
+                && fk.from_column == "manager_id"
+                && fk.to_table == "employees"
+                && fk.to_column == "id"
+        }));
     }
 }

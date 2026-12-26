@@ -45,6 +45,20 @@ on those.
   left and right to close and open. The keys go to the tree you clicked last. Enter opens a
   connection or shows a table's first 100 rows.
 
+## Database map
+
+- Switch any connection tab between **Query** and **Map** to explore tables and
+  relationships visually beside the schema browser and AI chat.
+- Ask the built-in AI chat or any external MCP agent (Claude Code, Cursor, etc.) to explore a
+  part of your schema (for example, *"explore the model around members"*); the agent calls
+  `show_schema_map` and the canvas updates live with a clean automatic layout, per-table notes,
+  real foreign keys (solid arrows) and AI-inferred logical relationships (dashed arrows).
+- Hover or click any table to spotlight its neighborhood with color-coded join columns and
+  matching colored arrows, add or remove tables manually with **Add to map** / `✓` beside any
+  table in the schema list, expand a table's foreign-key neighbors in one click, drag cards to
+  rearrange, and pan or zoom the canvas.
+- Maps are saved per connection between launches and readable by agents via `get_schema_map`.
+
 ## SQL editor
 
 - The statement under the cursor is marked by a bar beside its lines and a Run button at the

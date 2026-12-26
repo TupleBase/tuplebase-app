@@ -22,8 +22,8 @@ use sqlx::{Executor, Row};
 
 use super::connect::pool_options;
 use super::{
-    Dialect, ObjectInfo, ObjectKind, ParamMode, Parameter, Source, call_head, objects, postgres,
-    sql_comment, unsupported,
+    Dialect, ForeignKey, ObjectInfo, ObjectKind, ParamMode, Parameter, PrimaryKey, SchemaRelations,
+    Source, call_head, objects, postgres, sql_comment, unsupported,
 };
 use crate::config::{Adapter, Connection};
 
@@ -210,6 +210,76 @@ pub(super) async fn columns(
         .bind(table)
         .fetch_all(pool)
         .await?)
+}
+
+/// Foreign keys in this database. Redshift lacks `LATERAL unnest`, so this reads the
+/// `information_schema` constraint views and casts every column to `varchar` for sqlx.
+const FOREIGN_KEYS: &str = concat!(
+    "SELECT rc.constraint_name::varchar, \
+            fk.table_schema::varchar, fk.table_name::varchar, fk.column_name::varchar, \
+            pk.table_schema::varchar, pk.table_name::varchar, pk.column_name::varchar \
+     FROM information_schema.referential_constraints rc \
+     JOIN information_schema.key_column_usage fk \
+       ON fk.constraint_schema = rc.constraint_schema \
+      AND fk.constraint_name = rc.constraint_name \
+     JOIN information_schema.key_column_usage pk \
+       ON pk.constraint_schema = rc.unique_constraint_schema \
+      AND pk.constraint_name = rc.unique_constraint_name \
+      AND pk.ordinal_position = fk.ordinal_position \
+     WHERE ",
+    user_schema!("fk.table_schema"),
+    " ORDER BY 2, 3, 1, fk.ordinal_position"
+);
+
+/// Primary keys in this database.
+const PRIMARY_KEYS: &str = concat!(
+    "SELECT kcu.table_schema::varchar, kcu.table_name::varchar, kcu.column_name::varchar \
+     FROM information_schema.table_constraints tc \
+     JOIN information_schema.key_column_usage kcu \
+       ON kcu.constraint_schema = tc.constraint_schema \
+      AND kcu.constraint_name = tc.constraint_name \
+     WHERE tc.constraint_type = 'PRIMARY KEY' AND ",
+    user_schema!("kcu.table_schema"),
+    " ORDER BY 1, 2, kcu.ordinal_position"
+);
+
+/// Foreign keys and primary keys across user schemas (best effort per catalog view).
+pub(super) async fn relationships(pool: &PgPool) -> Result<SchemaRelations> {
+    let fk_rows: Vec<(String, String, String, String, String, String, String)> =
+        sqlx::query_as(FOREIGN_KEYS)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    let pk_rows: Vec<(String, String, String)> = sqlx::query_as(PRIMARY_KEYS)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+    Ok(SchemaRelations {
+        foreign_keys: fk_rows
+            .into_iter()
+            .map(
+                |(name, from_schema, from_table, from_column, to_schema, to_table, to_column)| {
+                    ForeignKey {
+                        name,
+                        from_schema,
+                        from_table,
+                        from_column,
+                        to_schema,
+                        to_table,
+                        to_column,
+                    }
+                },
+            )
+            .collect(),
+        primary_keys: pk_rows
+            .into_iter()
+            .map(|(schema, table, column)| PrimaryKey {
+                schema,
+                table,
+                column,
+            })
+            .collect(),
+    })
 }
 
 pub(super) async fn list_objects(pool: &PgPool) -> Vec<ObjectInfo> {

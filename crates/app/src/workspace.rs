@@ -22,6 +22,7 @@ use tuplebase_core::config::{
     Appearance, Config, Connection, DEFAULT_FONT_SIZE, kept_unreadable_message,
 };
 use tuplebase_core::db::Db;
+use tuplebase_core::schema_map::{SchemaMapStore, UpdatedBy};
 use tuplebase_core::secrets::{ConnectionSecrets, Secret};
 use tuplebase_core::state::SessionState;
 use tuplebase_core::{app_status, mcp_status, secrets, updates};
@@ -349,6 +350,7 @@ impl Workspace {
         this.restore_tabs(window, cx);
         this.watch_mcp_servers(cx);
         this.watch_connections(cx);
+        this.watch_schema_maps(cx);
         if this.config.check_for_updates {
             this.check_for_updates(cx);
         }
@@ -370,6 +372,63 @@ impl Workspace {
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Watches `schema-maps.json` for updates written by `tuplebase-mcp` (whether from
+    /// the built-in Chat panel or an external agent like Claude Code / Cursor). Only
+    /// checks the file's mtime unless it changed, so idle polling is nearly free (A1).
+    fn watch_schema_maps(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut last_modified = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let changed = blocking(move || {
+                    let modified = SchemaMapStore::modified();
+                    if modified.is_some() && modified != last_modified {
+                        let store = SchemaMapStore::load().ok();
+                        Ok((modified, store))
+                    } else {
+                        Ok((last_modified, None))
+                    }
+                })
+                .await;
+                let Ok((modified, store)) = changed else {
+                    continue;
+                };
+                last_modified = modified;
+                let Some(store) = store else {
+                    continue;
+                };
+                let ok = this.update(cx, |this, cx| {
+                    let mut focus_tab: Option<String> = None;
+                    for open in &this.tabs {
+                        let Some(incoming) = store.maps.get(&open.name) else {
+                            continue;
+                        };
+                        let current_rev = open.tab.read(cx).applied_schema_map_revision(cx);
+                        if incoming.revision > current_rev {
+                            let by_agent = incoming.updated_by == UpdatedBy::Agent;
+                            let incoming = incoming.clone();
+                            let applied = open
+                                .tab
+                                .update(cx, |tab, cx| tab.apply_external_schema_map(incoming, cx));
+                            if applied && by_agent {
+                                focus_tab = Some(open.name.clone());
+                            }
+                        }
+                    }
+                    if let Some(name) = focus_tab {
+                        this.show_tab(&name, cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -998,6 +1057,17 @@ impl Workspace {
                 tab.update(cx, |tab, cx| tab.set_status(status, cx));
             }
             TabEvent::ConnectionChanged => self.refresh_connected(cx),
+            TabEvent::AskAgent(prompt) => {
+                self.chat_open = true;
+                let prompt = prompt.clone();
+                self.chat.update(cx, |chat, cx| {
+                    chat.focus(window, cx);
+                    if let Some(prompt) = prompt {
+                        chat.ask_prompt(prompt, cx);
+                    }
+                });
+                cx.notify();
+            }
         }
     }
 
@@ -1168,6 +1238,12 @@ impl Workspace {
         if let Some(old) = &renamed_from {
             self.session.rename_connection(old, &name);
             self.schedule_session_save(cx);
+            let (old_map, new_map) = (old.clone(), name.clone());
+            cx.spawn(async move |_, _| {
+                let _ =
+                    blocking(move || SchemaMapStore::rename_connection(&old_map, &new_map)).await;
+            })
+            .detach();
             if let Some(ix) = self.tab_index(old) {
                 self.tabs[ix].name = name.clone();
             }
@@ -1249,6 +1325,11 @@ impl Workspace {
         self.config.remove(&name);
         self.session.remove_connection(&name);
         self.schedule_session_save(cx);
+        let remove_map = name.clone();
+        cx.spawn(async move |_, _| {
+            let _ = blocking(move || SchemaMapStore::remove_connection(&remove_map)).await;
+        })
+        .detach();
         let save = self.config_saves.save(self.config.clone());
         let db = self.db.clone();
         cx.notify();

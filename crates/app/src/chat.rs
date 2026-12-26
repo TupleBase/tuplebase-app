@@ -109,6 +109,13 @@ impl ChatPanel {
         self.input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
+    /// Sends a prompt directly (for example from the Schema Map's "Explore with AI" button).
+    pub(crate) fn ask_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if !prompt.trim().is_empty() && !self.busy {
+            self.send(prompt, cx);
+        }
+    }
+
     fn send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
         if text.is_empty() || self.busy {

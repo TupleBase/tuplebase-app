@@ -13,10 +13,14 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use tuplebase_core::app_status;
-use tuplebase_core::config::{self, Config, Connection};
-use tuplebase_core::db::{Db, ExecOptions};
+use tuplebase_core::config::{self, Adapter, Config, Connection};
+use tuplebase_core::db::{Db, ExecOptions, TableInfo};
 use tuplebase_core::mcp_status::Heartbeat;
 use tuplebase_core::mongo_shell::{AggregateRequest, FindRequest};
+use tuplebase_core::schema_map::{
+    MapRelation, MapTable, RelationSource, SchemaMapStore, SchemaMapUpdate, TableRef, UpdateMode,
+    UpdatedBy,
+};
 
 const DEFAULT_MAX_ROWS: usize = 200;
 
@@ -82,6 +86,72 @@ struct AggregateArgs {
     pipeline: serde_json::Value,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct RelationshipsArgs {
+    /// Connection name, as returned by list_connections.
+    connection: String,
+    /// Optional schema filter: only relationships touching this schema.
+    schema: Option<String>,
+    /// Optional table filter: only relationships touching this table (incoming or outgoing).
+    table: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MapTableSpec {
+    /// Table or collection name.
+    table: String,
+    /// Schema or database name; resolved automatically from list_tables when omitted.
+    schema: Option<String>,
+    /// Short 1-line explanation of this table's role in the model, shown on the card.
+    note: Option<String>,
+    /// Column names to highlight on the card (such as key join or domain columns).
+    highlight_columns: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct InferredRelationSpec {
+    /// Source (child/referencing) table name.
+    from_table: String,
+    /// Source schema; resolved automatically when omitted.
+    from_schema: Option<String>,
+    /// Source column or field name (e.g. `member_id`).
+    from_column: String,
+    /// Target (parent/referenced) table name.
+    to_table: String,
+    /// Target schema; resolved automatically when omitted.
+    to_schema: Option<String>,
+    /// Target column or field name (e.g. `id`).
+    to_column: String,
+    /// Short relationship label shown on the edge (e.g. "belongs to", "has many").
+    label: Option<String>,
+    /// Cardinality such as "N:1", "1:1", "1:N" or "N:M".
+    cardinality: Option<String>,
+    /// Short explanation of why these tables relate, shown on hover.
+    note: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ShowSchemaMapArgs {
+    /// Connection name, as returned by list_connections.
+    connection: String,
+    /// Tables (or collections) to place on the visual schema map (or remove in "remove" mode).
+    tables: Vec<MapTableSpec>,
+    /// Optional short title shown above the diagram (e.g. "Member & Billing Model").
+    title: Option<String>,
+    /// Optional 1-2 sentence overview of the mapped model.
+    summary: Option<String>,
+    /// Optional central table name (or "schema.table") to center and accent in the layout.
+    focus: Option<String>,
+    /// Optional logical or inferred relationships (drawn as dashed lines) for tables without
+    /// database foreign keys or on NoSQL engines.
+    inferred_relationships: Option<Vec<InferredRelationSpec>>,
+    /// How to combine with the current map: "replace" (default), "add", or "remove".
+    mode: Option<String>,
+    /// Whether to automatically include real database foreign keys between the mapped tables.
+    /// Defaults to true.
+    include_foreign_keys: Option<bool>,
+}
+
 #[derive(Clone)]
 struct Server {
     db: Arc<Db>,
@@ -128,6 +198,62 @@ fn find_connection(name: &str) -> anyhow::Result<Connection> {
         .find(name)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("no connection named \"{name}\"; call list_connections"))
+}
+
+/// Resolves a `(schema, table)` reference against the database's known tables, preferring
+/// an exact schema match, then the engine's default schema, then a unique table-name match.
+fn resolve_table(
+    conn: &Connection,
+    known: &[TableInfo],
+    schema: Option<&str>,
+    table: &str,
+) -> Option<TableRef> {
+    if let Some(schema) = schema {
+        if let Some(found) = known
+            .iter()
+            .find(|t| t.schema.eq_ignore_ascii_case(schema) && t.name.eq_ignore_ascii_case(table))
+        {
+            return Some(TableRef::new(found.schema.clone(), found.name.clone()));
+        }
+        return None;
+    }
+    if let Some((s, name)) = table.split_once('.') {
+        return resolve_table(conn, known, Some(s), name);
+    }
+    let default_schema = match conn.adapter {
+        Adapter::Postgres | Adapter::Redshift => "public",
+        Adapter::Sqlite => "main",
+        Adapter::Mysql | Adapter::Mariadb | Adapter::Mongodb | Adapter::Documentdb => {
+            conn.database.as_str()
+        }
+        Adapter::Dynamodb => "",
+    };
+    let matches: Vec<&TableInfo> = known
+        .iter()
+        .filter(|t| t.name.eq_ignore_ascii_case(table))
+        .collect();
+    if matches.len() == 1 {
+        let found = matches[0];
+        return Some(TableRef::new(found.schema.clone(), found.name.clone()));
+    }
+    if let Some(found) = matches
+        .iter()
+        .find(|t| t.schema.eq_ignore_ascii_case(default_schema))
+    {
+        return Some(TableRef::new(found.schema.clone(), found.name.clone()));
+    }
+    matches
+        .first()
+        .map(|found| TableRef::new(found.schema.clone(), found.name.clone()))
+}
+
+fn parse_update_mode(mode: Option<&str>) -> anyhow::Result<UpdateMode> {
+    match mode.map(str::trim).unwrap_or("replace") {
+        "" | "replace" => Ok(UpdateMode::Replace),
+        "add" => Ok(UpdateMode::Add),
+        "remove" => Ok(UpdateMode::Remove),
+        other => anyhow::bail!("unknown mode \"{other}\": use \"replace\", \"add\" or \"remove\""),
+    }
 }
 
 #[tool_router]
@@ -205,6 +331,220 @@ impl Server {
                     .describe_table(&conn, args.schema.as_deref(), &args.table)
                     .await?;
                 Ok(json!(columns))
+            }
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "List foreign keys and primary keys of a SQL connection, optionally \
+                       filtered to a specific schema or table. Fast catalog lookup for \
+                       understanding table relationships."
+    )]
+    async fn list_relationships(
+        &self,
+        Parameters(args): Parameters<RelationshipsArgs>,
+    ) -> ToolResult {
+        reply(
+            async {
+                let conn = find_connection(&args.connection)?;
+                let mut rels = self.db.list_relationships(&conn).await?;
+                if let Some(schema) = args.schema.as_deref() {
+                    rels.foreign_keys.retain(|fk| {
+                        fk.from_schema.eq_ignore_ascii_case(schema)
+                            || fk.to_schema.eq_ignore_ascii_case(schema)
+                    });
+                    rels.primary_keys
+                        .retain(|pk| pk.schema.eq_ignore_ascii_case(schema));
+                }
+                if let Some(table) = args.table.as_deref() {
+                    rels.foreign_keys.retain(|fk| {
+                        fk.from_table.eq_ignore_ascii_case(table)
+                            || fk.to_table.eq_ignore_ascii_case(table)
+                    });
+                    rels.primary_keys
+                        .retain(|pk| pk.table.eq_ignore_ascii_case(table));
+                }
+                Ok(json!(rels))
+            }
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Read the tables and relationships currently displayed on the visual \
+                       Schema Map for a connection in TupleBase (including manual edits made \
+                       by the user)."
+    )]
+    async fn get_schema_map(&self, Parameters(args): Parameters<ConnectionArgs>) -> ToolResult {
+        reply(
+            async {
+                let conn = find_connection(&args.connection)?;
+                let store = SchemaMapStore::load()?;
+                let map = store.maps.get(&conn.name).cloned().unwrap_or_default();
+                Ok(json!({
+                    "connection": conn.name,
+                    "map": map,
+                }))
+            }
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Display or update the interactive visual Schema Map in the TupleBase \
+                       app for a connection. Automatically includes real database foreign \
+                       keys (solid lines) between the mapped tables and supports optional \
+                       inferred_relationships (dashed lines), per-table notes, highlighted \
+                       columns, and a focus table. Works live when TupleBase is open."
+    )]
+    async fn show_schema_map(&self, Parameters(args): Parameters<ShowSchemaMapArgs>) -> ToolResult {
+        reply(
+            async {
+                let conn = find_connection(&args.connection)?;
+                let mode = parse_update_mode(args.mode.as_deref())?;
+                let include_fks = args.include_foreign_keys.unwrap_or(true);
+                let known_tables = self.db.list_tables(&conn).await?;
+
+                let mut resolved_tables = Vec::new();
+                let mut missing_tables = Vec::new();
+                for spec in args.tables {
+                    if let Some(tref) =
+                        resolve_table(&conn, &known_tables, spec.schema.as_deref(), &spec.table)
+                    {
+                        resolved_tables.push(MapTable {
+                            schema: tref.schema,
+                            table: tref.table,
+                            note: spec.note,
+                            highlight_columns: spec.highlight_columns.unwrap_or_default(),
+                            x: None,
+                            y: None,
+                        });
+                    } else {
+                        missing_tables.push(match spec.schema {
+                            Some(s) => format!("{s}.{}", spec.table),
+                            None => spec.table,
+                        });
+                    }
+                }
+
+                let focus = args
+                    .focus
+                    .as_deref()
+                    .and_then(|f| resolve_table(&conn, &known_tables, None, f));
+
+                let mut relations = Vec::new();
+                for inf in args.inferred_relationships.unwrap_or_default() {
+                    let from = resolve_table(
+                        &conn,
+                        &known_tables,
+                        inf.from_schema.as_deref(),
+                        &inf.from_table,
+                    );
+                    let to = resolve_table(
+                        &conn,
+                        &known_tables,
+                        inf.to_schema.as_deref(),
+                        &inf.to_table,
+                    );
+                    if let (Some(from), Some(to)) = (from, to) {
+                        relations.push(MapRelation {
+                            from_schema: from.schema,
+                            from_table: from.table,
+                            from_column: inf.from_column,
+                            to_schema: to.schema,
+                            to_table: to.table,
+                            to_column: inf.to_column,
+                            source: RelationSource::Inferred,
+                            name: None,
+                            label: inf.label,
+                            cardinality: inf.cardinality,
+                            note: inf.note,
+                        });
+                    }
+                }
+
+                let db_fks = if include_fks && mode != UpdateMode::Remove {
+                    self.db
+                        .list_relationships(&conn)
+                        .await
+                        .map(|r| r.foreign_keys)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let (updated, ()) = SchemaMapStore::update_connection(&conn.name, |map| {
+                    map.apply_update(SchemaMapUpdate {
+                        mode,
+                        title: args.title,
+                        summary: args.summary,
+                        focus,
+                        tables: resolved_tables,
+                        relations,
+                        updated_by: UpdatedBy::Agent,
+                    });
+                    if !db_fks.is_empty() {
+                        let present = map.table_keys();
+                        let fk_rels = db_fks
+                            .into_iter()
+                            .filter(|fk| {
+                                present.contains(&TableRef::new(
+                                    fk.from_schema.clone(),
+                                    fk.from_table.clone(),
+                                )) && present.contains(&TableRef::new(
+                                    fk.to_schema.clone(),
+                                    fk.to_table.clone(),
+                                ))
+                            })
+                            .map(|fk| MapRelation {
+                                from_schema: fk.from_schema,
+                                from_table: fk.from_table,
+                                from_column: fk.from_column,
+                                to_schema: fk.to_schema,
+                                to_table: fk.to_table,
+                                to_column: fk.to_column,
+                                source: RelationSource::ForeignKey,
+                                name: Some(fk.name),
+                                label: None,
+                                cardinality: Some("N:1".to_owned()),
+                                note: None,
+                            })
+                            .collect();
+                        map.merge_relations(fk_rels);
+                    }
+                })?;
+
+                let open = app_status::open_connections().ok().flatten();
+                let app_running = open.is_some();
+                let app_has_connection_open = open
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|name| name == &conn.name));
+                let fk_count = updated
+                    .relations
+                    .iter()
+                    .filter(|r| r.source == RelationSource::ForeignKey)
+                    .count();
+                let inferred_count = updated
+                    .relations
+                    .iter()
+                    .filter(|r| r.source == RelationSource::Inferred)
+                    .count();
+
+                Ok(json!({
+                    "connection": conn.name,
+                    "app_running": app_running,
+                    "app_has_connection_open": app_has_connection_open,
+                    "revision": updated.revision,
+                    "mapped_tables": updated
+                        .tables
+                        .iter()
+                        .map(|t| format!("{}.{}", t.schema, t.table))
+                        .collect::<Vec<_>>(),
+                    "foreign_keys_count": fk_count,
+                    "inferred_relationships_count": inferred_count,
+                    "missing_tables": missing_tables,
+                }))
             }
             .await,
         )
@@ -290,14 +630,19 @@ impl ServerHandler for Server {
     }
 }
 
-const INSTRUCTIONS: &str = "Query the user's databases saved in TupleBase. Start with \
-    list_connections, then list_tables / describe_table, then run_query. When the user means \
-    the database they are working on, list_open_connections says which ones are open in the \
-    app. Write run_query in the connection's query_language: SQL for SQL engines, a Mongo \
-    shell command (db.<collection>.find(...), .aggregate([...]), countDocuments, distinct) for \
-    MongoDB and DocumentDB, PartiQL (one SELECT) for DynamoDB. On MongoDB and DocumentDB, \
-    find and aggregate take JSON arguments instead of shell syntax and are always read-only. \
-    Connections are read-only unless list_connections says writable.";
+const INSTRUCTIONS: &str = "Query and visually explore the user's databases saved in TupleBase. \
+    Start with list_connections, then list_tables / list_relationships / describe_table, then \
+    run_query. When the user means the database they are working on, list_open_connections says \
+    which ones are open in the app. When the user asks to explore, explain or visualize a data \
+    model or relationships around a topic or table, inspect tables and foreign keys first (and \
+    columns when FKs are missing), then call show_schema_map to render a clean interactive diagram \
+    live in the TupleBase app with a short title, summary, focus table, brief per-table notes, \
+    and inferred_relationships where database FKs are absent. Call get_schema_map to see what is \
+    already on the user's canvas. Write run_query in the connection's query_language: SQL for SQL \
+    engines, a Mongo shell command (db.<collection>.find(...), .aggregate([...]), countDocuments, \
+    distinct) for MongoDB and DocumentDB, PartiQL (one SELECT) for DynamoDB. On MongoDB and \
+    DocumentDB, find and aggregate take JSON arguments instead of shell syntax and are always \
+    read-only. Connections are read-only unless list_connections says writable.";
 
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -509,8 +854,64 @@ mod tests {
             "find",
             "aggregate",
             "read-only",
+            "show_schema_map",
+            "list_relationships",
         ] {
             assert!(INSTRUCTIONS.contains(word), "{word}");
         }
+    }
+
+    #[test]
+    fn resolve_table_prefers_explicit_or_default_schema_and_parses_qualified_names() {
+        let conn = connection("pg", Adapter::Postgres);
+        let known = vec![
+            TableInfo {
+                schema: "public".into(),
+                name: "members".into(),
+                kind: "BASE TABLE".into(),
+            },
+            TableInfo {
+                schema: "billing".into(),
+                name: "members".into(),
+                kind: "BASE TABLE".into(),
+            },
+            TableInfo {
+                schema: "billing".into(),
+                name: "invoices".into(),
+                kind: "BASE TABLE".into(),
+            },
+        ];
+        assert_eq!(
+            resolve_table(&conn, &known, None, "members"),
+            Some(TableRef::new("public", "members"))
+        );
+        assert_eq!(
+            resolve_table(&conn, &known, Some("billing"), "members"),
+            Some(TableRef::new("billing", "members"))
+        );
+        assert_eq!(
+            resolve_table(&conn, &known, None, "billing.members"),
+            Some(TableRef::new("billing", "members"))
+        );
+        assert_eq!(
+            resolve_table(&conn, &known, None, "invoices"),
+            Some(TableRef::new("billing", "invoices"))
+        );
+        assert_eq!(resolve_table(&conn, &known, None, "missing"), None);
+    }
+
+    #[test]
+    fn parse_update_mode_accepts_known_modes_and_rejects_others() {
+        assert_eq!(parse_update_mode(None).unwrap(), UpdateMode::Replace);
+        assert_eq!(
+            parse_update_mode(Some("replace")).unwrap(),
+            UpdateMode::Replace
+        );
+        assert_eq!(parse_update_mode(Some("add")).unwrap(), UpdateMode::Add);
+        assert_eq!(
+            parse_update_mode(Some("remove")).unwrap(),
+            UpdateMode::Remove
+        );
+        assert!(parse_update_mode(Some("merge")).is_err());
     }
 }
